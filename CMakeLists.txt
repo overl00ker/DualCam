@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.16)
 
 project("DualCam" LANGUAGES CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -43,6 +47,12 @@ set(DUALCAM_SOURCES
     main.cpp
     mainwindow.cpp
     mainwindow.h
+    bayer_mono.cpp
+    bayer_mono.h
+    physics_metrics.cpp
+    physics_metrics.h
+    pipeline_diagram.cpp
+    pipeline_diagram.h
     exif_writer.cpp
     exif_writer.h
     viewer_dialogs.cpp
@@ -53,6 +63,7 @@ set(DUALCAM_SOURCES
 )
 
 add_executable(DualCam ${DUALCAM_SOURCES})
+set_target_properties(DualCam PROPERTIES WIN32_EXECUTABLE TRUE)
 
 if(WIN32)
     add_library(DualCamIcon OBJECT appicon.rc)
@@ -80,11 +91,26 @@ if(DUALCAM_SEPARATE_VIEWER)
     target_compile_definitions(DualCam PRIVATE DUALCAM_SEPARATE_VIEWER)
 endif()
 
+if(NOT WIN32)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(DUALCAM_GST IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+    endif()
+endif()
+if(DUALCAM_GST_FOUND)
+    target_sources(DualCam PRIVATE gst_capture.cpp gst_capture.h)
+    target_link_libraries(DualCam PRIVATE PkgConfig::DUALCAM_GST)
+    target_compile_definitions(DualCam PRIVATE DUALCAM_HAVE_GST)
+else()
+    message(STATUS "GStreamer development files not found: libcamera capture goes through OpenCV (slower)")
+endif()
+
 add_executable(DualCamViewer
     viewer_main.cpp
     viewer_dialogs.cpp
     viewer_dialogs.h
 )
+set_target_properties(DualCamViewer PROPERTIES WIN32_EXECUTABLE TRUE)
 
 target_include_directories(DualCamViewer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -106,6 +132,16 @@ target_include_directories(test_exif PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(test_exif PRIVATE ${OpenCV_LIBS})
 add_test(NAME exif_roundtrip COMMAND test_exif)
 
+add_executable(test_bayer_mono test_bayer_mono.cpp bayer_mono.cpp bayer_mono.h)
+target_include_directories(test_bayer_mono PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(test_bayer_mono PRIVATE ${OpenCV_LIBS})
+add_test(NAME bayer_mono COMMAND test_bayer_mono)
+
+add_executable(test_physics_metrics test_physics_metrics.cpp physics_metrics.cpp physics_metrics.h)
+target_include_directories(test_physics_metrics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(test_physics_metrics PRIVATE ${OpenCV_LIBS})
+add_test(NAME physics_metrics COMMAND test_physics_metrics)
+
 if(WIN32)
     if(MINGW)
         set(_dualcam_runtime --compiler-runtime)
@@ -118,7 +154,7 @@ if(WIN32)
             VERBATIM)
     endif()
     if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
-        foreach(_dualcam_target DualCam test_exif)
+        foreach(_dualcam_target DualCam test_exif test_bayer_mono test_physics_metrics)
             add_custom_command(TARGET ${_dualcam_target} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         $<TARGET_RUNTIME_DLLS:${_dualcam_target}> "$<TARGET_FILE_DIR:${_dualcam_target}>"

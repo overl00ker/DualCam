@@ -297,7 +297,7 @@ QDialog* makeSurfaceDialog(const QJsonObject& obj, QWidget* parent) {
         theme->setAmbientLightStrength(0.55f);
         theme->setLightStrength(4.5f);
         theme->setHighlightLightStrength(2.0f);
-        QFont axisFont("Space Mono");
+        QFont axisFont("IBM Plex Sans");
         axisFont.setPointSize(13);
         theme->setFont(axisFont);
     } else {

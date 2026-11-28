@@ -231,6 +231,12 @@ void ResourceMonitor::sample()
             st.workerThreadCpu = rate(workerSec, m_lastWorkerSec);
 
         if (frames.workerThreadId > 0) {
+            st.cam1Fps = (frames.cam1 - m_lastFrames.cam1) / dt;
+            st.cam2Fps = (frames.cam2 - m_lastFrames.cam2) / dt;
+            st.cam1Lost = (frames.lost1 - m_lastFrames.lost1) / dt;
+            st.cam2Lost = (frames.lost2 - m_lastFrames.lost2) / dt;
+            st.cam1Unused = (frames.unused1 - m_lastFrames.unused1) / dt;
+            st.cam2Unused = (frames.unused2 - m_lastFrames.unused2) / dt;
             st.processedFps = (frames.processed - m_lastFrames.processed) / dt;
             st.displayedFps = (frames.displayed - m_lastFrames.displayed) / dt;
             st.droppedFps = (frames.dropped - m_lastFrames.dropped) / dt;

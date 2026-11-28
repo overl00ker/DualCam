@@ -119,19 +119,59 @@ the polarized signal, a constant dark offset and noise. Every processing step be
 
 ## Signal path: every formula and what it means
 
-Order of processing, as implemented: capture → grey level → mirror flip of CAM2 → motion detection → temporal accumulation → bilateral filter → sharpness metric — all on a worker thread — then, on the main thread: registration → sharpness matching → difference with $k$ → clipping → noise floor → display.
+Order of processing, as implemented: capture (Mono RAW or Color) → flat-field correction (both in one thread per camera) → mirror flip of CAM2 → motion detection → temporal accumulation → bilateral filter → sharpness metric (on the processing thread) — then, on the main thread: registration → sharpness matching → difference with $k$ → clipping → noise floor → display.
 
-### 1. Capture and grey level
+### 1. Capture: Mono RAW and Color
 
 $$
-Y = 0.299\,R + 0.587\,G + 0.114\,B
+\tilde I(x, y) = 255\,g_{p(x,y)}\,\frac{r(x, y) - b}{w - b}
 $$
 
-**What it is.** In the grey modes a colour frame is converted to luma by the standard weights (OpenCV `BGR2GRAY`); a monochrome sensor (*native grey*) is used as is. All values are in DN, 0…255.
+**What it is.** *Mono RAW*, the measuring mode, bypasses the camera's ISP. Each camera delivers its raw Bayer frame, and every photosite becomes one monochrome pixel at the full 1456 × 1088: the black level $b = 60$ DN is subtracted from the 10-bit value $r$, the result is multiplied by the gain $g_p$ of the photosite's filter position $p$ (one of the four places in the 2 × 2 R, G, G, B cell) and scaled linearly to 0…255, with $w = 1023$ the white level. *Color* is the ISP's processed colour image, for looking at the scene. Cameras without a raw stream (USB, Windows) give the luma $0.299R + 0.587G + 0.114B$ in Mono. All values are in DN, 0…255. EXIF: `colorMode` = `MONO_RAW`, `MONO_LUMA` or `RGB`, and `bayerGains`.
 
-**Why this form.** At the laser lines the instrument is built for (808 and 1064 nm) the dyes of a Bayer mosaic are almost transparent, so the three pixel groups respond nearly equally. The weighted sum is then close to the raw sensor signal and demosaicing artefacts are suppressed.
+**Why this form.** The detector model above and the difference $D$ assume a response linear in light, with gains that stay fixed. The ISP output is neither: it is gamma-encoded and passes through white-balance gains, a colour matrix, lens-shading correction and spatial and temporal denoising, and the white balance and lens shading adapt on each camera separately (only gain and shutter are locked). With a gamma curve the same polarized source would leave a smaller $D$ on a bright background than on a dark one. The raw value is linear and passes through nothing that adapts. A Bayer sensor has no sub-pixels: each photosite is one pixel under one colour filter, and the ISP's full-size colour image interpolates the two missing colours of every pixel from its neighbours. Using the photosites directly keeps the full resolution without that interpolation.
 
-**Physical meaning and limits.** Processing is 8-bit. Uniform quantization with step $q$ adds variance $q^2/12$ per sample, so a difference of two independently quantized samples carries $q^2(1+k^2)/12 \approx q^2/6$. The IMX296 sensor digitizes 10 bits; going to 8 bits makes the step four times larger, which is 12 dB more quantization noise. Saturation is set by the background: it fills the pixel's full well whether or not it is later subtracted, so the exposure must be chosen by the background brightness.
+**Pixels: Sharp, Smooth or Photosites.** Every photosite of a colour sensor sits under one R, G or B filter, so a raw photosite is not a monochrome value: wherever the scene's colour or the light's spectrum differs from the Balance target, the four positions read differently and the image carries a 2 × 2 grid. Flipping and registering CAM2 then makes $D$ compare different filters at the same place. *Sharp* and *Smooth* (the choice next to the mode) turn every photosite into the luminance at that photosite, at the full 1456 × 1088, before anything else (flat field, flip, registration, $D$):
+
+$$
+L = m + (g \otimes g) \ast m - (w \otimes w) \ast m ,
+$$
+
+with $m$ the black-subtracted, gained signal, $g$ the binomial kernel of length $2r+1$ and $w$ its even taps doubled (a low-pass over the photosites of one colour). Each photosite loses the local offset of its own colour — the local mean of its colour minus the local mean of all colours — and keeps its own detail. The response is exactly zero at the three spatial frequencies of the 2 × 2 pattern, so a uniform area of any colour and spectrum leaves no pattern, with or without Balance. *Smooth* ($r = 1$) is $[1\,2\,1]\otimes[1\,2\,1]/16$: no negative weights and no overshoot, 0.5 of the contrast at half the Nyquist frequency (0.25 diagonally); no filter without negative weights can do better there. *Sharp* ($r = 2$, 5 × 5) keeps 0.75 (0.81 diagonally) and overshoots an edge by 6 %. Both are centred, linear and identical in the two cameras, so registration, $k$ and the model above are unaffected; the noise becomes spatially correlated, so measure $\sigma_D$ for the noise floor in the mode you use. The sum is formed before clamping at black, so read noise below black no longer lifts dark areas, and a pixel whose window holds a saturated photosite reads 255. *Photosites* is the previous behaviour, one photosite per pixel, exact only for light of the Balance spectrum (a laser line). Flat and dark frames record the choice and are not applied to frames formed another way; $k$ warns when switching between Photosites and Sharp/Smooth. EXIF: `pixels`.
+
+**Filter balance.** The four filter positions pass different fractions of the light: under room light one of them read half of the other three. Without correction the image carries the Bayer checkerboard, and the sharpness metric and registration respond to it. **Measure** (next to the mode) averages 30 frames of an evenly lit, unpolarized target per filter position and sets
+
+$$
+g_p = \frac{\bar m^{\,*}}{m_p}, \qquad \sum_p g_p\, m_p = \sum_p m_p ,
+$$
+
+i.e. $g_p \propto 1/m_p$, scaled so that the camera's mean level under the light it was measured with stays the same: switching the balance on or off then leaves $k$ valid for that light. Some gains are below 1, so a photosite at sensor saturation is set to 255 whatever its gain, and clipping stays visible. Only 2 × 2 cells in which none of the four photosites is clipped (0 or 250 and up) are averaged, so all four positions are measured over the same places. Testing photosites one by one would drop the weak, amplified filter first wherever the light is strong, and the gains would then depend on how much of the frame is saturated and on the gains already set: with a spot at 1.5 × full well a simulation gave 1.68, 1.85 and 1.98 on three successive presses for a true 2.33, against 2.33 every time with whole cells. A camera with fewer than 5 % usable cells, or whose darkest position averages below 10 DN, is left unchanged. The **Balance** checkbox switches the gains off and on. Off, every photosite is stored as measured: under room light the four positions of CAM1 differed by −9, −5, −4 and +17 %, which a saved frame shows as a fine grid of dots (the screen hides it, see the display note in [Implementation notes](#implementation-notes)). $k$ remembers the balance it was calibrated with and warns when it changes. The flat and dark frames remember the gains they were taken with and are rescaled per filter position to the gains in use, so measuring again or switching the balance off does not make the flat-field correction itself leave a pattern. The ratio depends on the spectrum of the light: for a laser line it is exact everywhere, for broadband light coloured objects keep a residual pattern, which the flat field (taken under the same light) removes pixel by pixel. Balance again, then retake the flat field and $k$, when the light changes. A flat must be of an evenly lit target: a "flat" of the scene itself would divide the scene out of every frame and leave a featureless plateau, so a flat with more than 2 % of its pixels below a tenth of its mean, or more than 2 % clipped, is not applied, and a dark frame above 20 DN (taken with light on it) is not used.
+
+**Physical meaning and limits.** Processing is 8-bit. Uniform quantization with step $q$ adds variance $q^2/12$ per sample, so a difference of two independently quantized samples carries $q^2(1+k^2)/12 \approx q^2/6$. The IMX296 sensor digitizes 10 bits; going to 8 bits makes the step four times larger, which is 12 dB more quantization noise. Linear values are lower than gamma-encoded ones for the same exposure (a dim background at about 90 DN in the ISP image reads about 30 DN raw), and dark scenes lose more to quantization than with a gamma curve, which spends more codes on the shadows: raise the exposure, keeping the background below saturation. Saturation is set by the background: it fills the pixel's full well whether or not it is later subtracted, so the exposure must be chosen by the background brightness. Only the nominal black level is subtracted; the remaining dark offset (a few DN, depending on exposure and temperature) stays. There is no defective-pixel correction. Registration, the flat field and $k$ belong to one mode; calibrate again after switching.
+
+### 1a. Flat-field correction (optional)
+
+$$
+C(\mathbf x) = \big(R(\mathbf x) - D(\mathbf x)\big)\,\frac{m}{F(\mathbf x) - D(\mathbf x)}, \qquad m = \big\langle F - D \big\rangle_{\text{frame}},
+$$
+
+for each camera separately: $R$ is the frame, $D$ the dark frame, $F$ the flat frame, both averaged over $N$ frames, all in DN.
+
+**What it is.** Every pixel has its own gain. The lens and the cube vignette the field (tens of per cent towards the corners), and pixels differ in sensitivity by $\gamma \approx 0.3$–1 % (pixel-response non-uniformity, PRNU). A flat frame, the image of a uniform target, records exactly this gain map; dividing by it makes the response equal everywhere, and the factor $m$ keeps the mean level in DN. The correction runs right after capture, in each camera's own thread, before the mirror flip and everything else, so the maps are in sensor orientation and do not depend on the flip setting.
+
+**Why it matters here.** Without it the channel ratio $g_1(\mathbf x)/g_2(\mathbf x)$ varies across the field: the two sensors vignette differently behind the two ports of the cube, so one $k$ is a compromise and the residual $\delta k(\mathbf x)\,B$ grows towards the edges, and the PRNU term $0.7\,\gamma B$ of the [error budget](#error-budget) stays as a fixed pattern that no accumulation removes. After the correction $C_i = \langle g_i\rangle\,I_i$, so $k = \langle g_1\rangle/\langle g_2\rangle$ is one number for the whole field. **Recalibrate $k$ after switching the correction on or off or taking a new flat**; the line under $k$ warns when the state differs from the one recorded with $k$.
+
+**Measuring.** *Dark frame* (optional): both lenses capped, exposure as for the measurement. The libcamera ISP already subtracts the sensor black level, so without a dark frame $D = 0$; with one, the offset $d_1 - k\,d_2$ of step 9 is removed too. *Flat frame*: a uniform, unpolarized target that fills the view — an opal diffuser over the lens, or a matte white sheet slightly out of focus — at 50–80 % of full scale. It must be unpolarized: the flat is divided out of every later frame, so a polarized flat (sky, glossy paint, glass) would subtract its own polarization from all measurements.
+
+**Accuracy.** The averaged flat keeps its own noise $\sigma_F/\sqrt N$, and in every corrected frame it becomes a fixed pattern. It must stay well below the $\gamma$ it removes: at about 1 % single-frame noise, $N = 64$ leaves 0.13 %. The default is 64 frames (8–256); the median of this noise is shown per camera and recorded. The result is rounded back to 8 bits, which adds the quantization variance $q^2/12$ once more. Pixels with $F - D \le 0.1\,m$ count as dead and pass through as $R - D$.
+
+**Saturation.** A pixel at or above the clip level in the raw frame is set to 255 after the correction, so step 11 still sees it as clipped — dividing would otherwise move it below the clip level. Corner pixels raised by the correction can reach 255 before the raw pixel clips; they then count as clipped too. Pixels clipped in the flat itself cannot be corrected, and their share is reported.
+
+**Linearity.** Like $k$, the correction assumes that DN is proportional to light and that the processing does not change in time. By default the libcamera ISP applies a tone (gamma) curve and adaptive lens shading; with a non-linear curve the correction is exact only near the flat's own level. For an exact correction fix both in the camera tuning file (linear curve, fixed shading).
+
+**Cost.** One multiply–subtract per pixel with the precomputed maps $G = m/(F-D)$ and $D\,G$: about 1 ms per 1456 × 1088 grey frame on one desktop core (3 ms in colour). A Raspberry Pi 5 core is slower, but each camera corrects its frames on its own core; the per-camera FPS in the top bar shows whether the cameras still deliver the requested rate. The maps take 8 bytes per pixel and channel, 13 MB per camera in grey.
+
+**Storage.** The dark and flat maps are saved next to the settings file (`flatfield/flat_cam1.png`, `dark_cam2.png`, …: 16-bit PNG, DN × 256) and restored on the next start, together with the per-pixel temporal noise $\sigma_{ij}$ of the frames averaged (`dark_sigma_cam1.png`, `flat_sigma_cam2.png`, …; frames taken before this was recorded have none). They are tied to the frame size and colour mode; on a mismatch the correction is skipped and the panel says so. EXIF: `flatField` — `enabled`, `applied`, `formula`, `flatAt`, `flatFrames`, `flatExposure`, `flatSize`, `meanLevelDN`, `gainMin`, `gainMax`, `flatNoisePercent`, `deadPixels`, `darkAt`, `darkFrames`, `darkExposure`, `darkLevelDN`.
 
 ### 2. Mirror flip of CAM2
 
@@ -169,7 +209,7 @@ $$
 
 so the signal-to-noise ratio improves by $\sqrt{2N-1}$: a factor of 3.9 for the default $N = 8$. The price is lag: after $n$ frames a step change has reached $1-(1-1/N)^n$ of its final value, i.e. the time constant is about $N$ frames (≈ 0.27 s for $N = 8$ at 30 fps).
 
-**What it does not remove.** Only the random terms (shot and read noise) are averaged away. Gain mismatch, misregistration, defocus and pixel-sensitivity non-uniformity repeat identically in every frame and pass through unchanged. Increasing $N$ helps only until the noise falls below those deterministic terms (see [Error budget](#error-budget)). The accumulator is kept in floating point; the output is rounded to 8 bits each frame.
+**What it does not remove.** Only the random terms (shot and read noise) are averaged away. Gain mismatch, misregistration, defocus and pixel-sensitivity non-uniformity repeat identically in every frame and pass through unchanged. Increasing $N$ helps only until the noise falls below those deterministic terms (see [Error budget](#error-budget)). The accumulator is a 16-bit fixed-point number in units of 1/256 DN; it stays within 0.03 DN of a floating-point accumulator for $N \le 30$. The output is rounded to 8 bits each frame.
 
 **Setting.** `timeBuffer` 1–30, default 8 (1 = off).
 
@@ -183,7 +223,7 @@ $$
 
 **What it is.** A smoothing whose weights fall off both with distance and with brightness difference. With strength $s$ (1–20) the window diameter is $s$ (rounded up to odd) and $\sigma_s = \sigma_r = 10\,s$. Because $\sigma_s$ is much larger than the window, spatially it is almost a flat $s \times s$ window, and the range term decides: neighbours that differ by much less than $\sigma_r$ are averaged, much larger differences are left out.
 
-**Physical meaning.** $\sigma_r$ is a contrast threshold in DN. At the default $s = 5$ ($\sigma_r = 50$ DN) any structure with a contrast below about 50 DN — including a weak laser spot — is smoothed like a 5 × 5 mean, while strong edges are preserved. The filter is non-linear and acts on each channel separately before subtraction, so wherever the channels differ (the laser is in one of them) it acts differently and leaves its own residual in $D$. For quantitative measurements keep it off or weak. It also runs before the sharpness metric and changes $F$.
+**Physical meaning.** $\sigma_r$ is a contrast threshold in DN. At the default $s = 5$ ($\sigma_r = 50$ DN) any structure with a contrast below about 50 DN — including a weak laser spot — is smoothed like a 5 × 5 mean, while strong edges are preserved. The filter is non-linear and acts on each channel separately before subtraction, so wherever the channels differ (the laser is in one of them) it acts differently and leaves its own residual in $D$. For quantitative measurements keep it off or weak. In Mono RAW it also takes whatever is left of the Bayer pattern for structure and smooths it differently in the two cameras. It also runs before the sharpness metric and changes $F$.
 
 **Setting.** `bilateralFilter`, `bilateralStrength`, default 5.
 
@@ -194,7 +234,7 @@ F_i = \operatorname{Var}\!\big[\nabla^2 \tilde I_i\big], \qquad
 \nabla^2 \approx \begin{pmatrix} 0 & 1 & 0\\ 1 & -4 & 1\\ 0 & 1 & 0 \end{pmatrix}
 $$
 
-computed over the whole frame of each camera.
+computed over the whole frame of each camera. In Mono RAW the four neighbours are taken two pixels away, under the same colour filter: with the adjacent ones, whatever is left of the Bayer pattern would count as fine detail. A 3 % filter residual raises the adjacent-neighbour $F$ by 85 % and a 15 % residual 22-fold, against 4 % and 9 % for the same-filter form; a 1 px defocus still lowers it 6-fold. Step 8 compares the two cameras' $F$, so a pattern-driven $F$ would blur the camera with the larger residual for nothing.
 
 **Why this form.** In Fourier space the Laplacian multiplies by $-\lvert\boldsymbol\omega\rvert^2$, so
 
@@ -301,7 +341,7 @@ $$
 D = g_1\,\eta\,p\,I_L\cos 2\psi + (d_1 - k\,d_2) + (n_1 - k\,n_2).
 $$
 
-The **sign** tells the orientation: $D > 0$ — the component analysed by CAM1's port dominates, $D < 0$ — the orthogonal one analysed by CAM2's port. The display shows $\lvert D\rvert$; the sign is currently not saved (see [Not implemented yet](#not-implemented-yet)). The dark levels leave a constant offset $d_1 - k\,d_2$ of a few DN, which is not subtracted yet and normally lies below the noise floor.
+The **sign** tells the orientation: $D > 0$ — the component analysed by CAM1's port dominates, $D < 0$ — the orthogonal one analysed by CAM2's port. The display shows $\lvert D\rvert$; the sign is currently not saved (see [Not implemented yet](#not-implemented-yet)). The dark levels leave a constant offset $d_1 - k\,d_2$ of a few DN; a dark frame in the flat-field correction (step 1a) removes it, and otherwise it normally lies below the noise floor.
 
 **Noise of the difference.** $\sigma_D^2 = \sigma_1^2 + k^2\sigma_2^2$. Background photons are Poisson-distributed; each channel collects about $B/2$, so the shot noise of $D$ is $\sigma_{\mathrm{sh}} \approx \sqrt B$ (in electrons). Subtraction removes the mean of the background, not its fluctuations. Read noise adds $\sigma_{\mathrm{rd}}\sqrt{1+k^2}$ and matters only in low light or with very short exposures.
 
@@ -326,6 +366,8 @@ One number collects every radiometric difference between the channels: port tran
 $$
 k = \frac{\tau_1\,\eta_1\,G_1\,t_1}{\tau_2\,\eta_2\,G_2\,t_2} .
 $$
+
+Vignetting differs between the two ports and varies over the field, so without the flat-field correction (step 1a) this ratio is not one number: the median takes a compromise, and the pixel spread $s$ below shows how much it varies.
 
 Changing the gain or the shutter of either camera changes $k$ in proportion, so $k$ must be calibrated with the exposure that will be used and the exposure locked afterwards. With automatic exposure each camera adapts on its own and $k$ becomes a random variable. DualCam warns when the exposure differs from the one at calibration.
 
@@ -363,7 +405,7 @@ For example, a background of 150 DN with $\sigma_k = 0.001$ leaves 0.15 DN, far 
 
 **Calibration target.** A matte, diffuse white surface filling the frame (paper, a ceramic tile): diffuse scattering depolarizes. Laser off. Avoid sky, water, glass and glossy paint. Exposure as for the measurement, background at roughly 50–80 % of full scale.
 
-**Storage.** $k$ is written to the settings file the moment it is measured, restored on the next start and not changed by presets; the mouse wheel changes it only when the field has focus. The line under the field shows the record, and every snapshot carries it in EXIF as `channelBalance`: `k`, `source` (calibrated / manual), `at`, `frames`, `perFrame` (all 20 values), `sigma`, `pixelSpread`, `pixelsPerFrame`, `exposureAtCalibration`, `exposureNow`, `frameSize`, `method`.
+**Storage.** $k$ is written to the settings file the moment it is measured, restored on the next start and not changed by presets; the mouse wheel changes it only when the field has focus. The line under the field shows the record, and every snapshot carries it in EXIF as `channelBalance`: `k`, `source` (calibrated / manual), `at`, `frames`, `perFrame` (all 20 values), `sigma`, `pixelSpread`, `pixelsPerFrame`, `exposureAtCalibration`, `exposureNow`, `flatFieldAtCalibration`, `flatFieldNow`, `frameSize`, `method`.
 
 ### 11. Saturation (clip level)
 
@@ -402,7 +444,7 @@ G = \begin{cases} 255/\max\lvert D\rvert & \text{stretch on}\\ 1 & \text{stretch
 \text{colour} = \mathrm{JET}(c).
 $$
 
-**Meaning.** Purely for viewing: linear, and $D = 0$ stays 0. The top of the colour scale is $255/G$ DN; both the factor and the scale are shown on the image. Stretch changes the picture, not the physics, and is not comparable between sessions. EXIF: `diff.displayGain`, `diff.fullScaleDN`, `diff.maxAbsDiffDN`; the colour index of a saved diff image converts back to DN as $\lvert D\rvert \approx c/G$.
+**Meaning.** Purely for viewing: linear, and $D = 0$ stays 0. The top of the colour scale is $255/G$ DN; the factor $G$ and the top of the scale are shown next to the Stretch switch and on the image. Stretch changes the picture, not the physics, and is not comparable between sessions. EXIF: `diff.displayGain`, `diff.fullScaleDN`, `diff.maxAbsDiffDN`; the colour index of a saved diff image converts back to DN as $\lvert D\rvert \approx c/G$.
 
 ### 14. Peak tracking
 
@@ -440,7 +482,7 @@ The profile samples the image every ≈ 1 px along the drawn line with bilinear 
 
 ### 17. Exposure
 
-The recorded signal is proportional to analogue gain × exposure time × scene radiance. Manual gain and shutter (shared or per camera) are applied to libcamera (CSI) cameras; USB cameras keep their own automatic exposure. Exposure must be locked for $k$ to remain valid (step 10). EXIF: `exposure`.
+The recorded signal is proportional to analogue gain × exposure time × scene radiance. Manual gain (1–20×) and shutter (50–40 000 µs), shared or per camera, are applied to libcamera (CSI) cameras; USB cameras keep their own automatic exposure. A frame cannot be shorter than its exposure: when the longest shutter plus 0.5 ms of readout exceeds the frame period of the chosen mode, the frame rate is lowered when the cameras start (40 000 µs → 24 fps) and the status bar says so; otherwise libcamera would shorten the exposure to fit the frame and the recorded shutter would be wrong. Exposure must be locked for $k$ to remain valid (step 10). EXIF: `exposure`.
 
 ---
 
@@ -459,13 +501,13 @@ and the signal-to-noise ratio of a source is $\mathrm{SNR}_D = \eta\,p\,I_L\cos 
 | $\delta k\,B$ | gain mismatch | everywhere, ∝ brightness | Calibrate k (step 10) | $\sigma_k B$ |
 | $\nabla B\cdot\delta\mathbf r$ | misregistration | at edges | homography, sub-pixel, ECC (step 7) | ≈ 0.1 px × gradient |
 | $\tfrac12\Delta\sigma^2\nabla^2 B$ | different focus | outlines of bright objects | Focus panel, PSF matching (steps 6, 8) | lower resolution for point sources |
-| $0.7\,\gamma B$ | pixel response non-uniformity, $\gamma \approx 0.3$–1 % | fixed pattern ∝ brightness | not corrected yet | all of it |
+| $0.7\,\gamma B$ | pixel response non-uniformity, $\gamma \approx 0.3$–1 % | fixed pattern ∝ brightness | flat-field correction (step 1a) | noise of the flat, $\approx 0.7\,B\,\sigma_F/(F\sqrt N)$ |
 | $B/(2N-1)$ | shot noise | random | accumulation (step 4), noise floor (step 12) | decreases with $N$ |
 | $\sigma_{\mathrm{rd}}\sqrt{1+k^2}$ | read noise | random | accumulation | matters in low light only |
 | $d_1 - k\,d_2$ | dark level | constant offset | noise floor | a few DN |
 | $q^2(1+k^2)/12$ | 8-bit quantization | random | — | fixed by bit depth |
 
-The pixel-response term comes from independent sensitivity patterns $1+\gamma_j$ of the two sensors: $\gamma\sqrt{1+k^2}\,B/2 \approx 0.7\,\gamma B$. It is of the same order as shot noise ($B = 10^4$ electrons: shot noise 100 e⁻, non-uniformity at $\gamma = 1$ % ≈ 70 e⁻), but it does not average away: after $N = 8$ frames shot noise falls to 26 e⁻ and the fixed pattern dominates by almost a factor of three. Beyond that point a deeper accumulation brings nothing without a flat-field correction. The table also dictates the order of work: lock the exposure, register, match focus mechanically, calibrate $k$ — then accumulate.
+The pixel-response term comes from independent sensitivity patterns $1+\gamma_j$ of the two sensors: $\gamma\sqrt{1+k^2}\,B/2 \approx 0.7\,\gamma B$. It is of the same order as shot noise ($B = 10^4$ electrons: shot noise 100 e⁻, non-uniformity at $\gamma = 1$ % ≈ 70 e⁻), but it does not average away: after $N = 8$ frames shot noise falls to 26 e⁻ and the fixed pattern dominates by almost a factor of three. Beyond that point a deeper accumulation brings nothing unless the flat-field correction (step 1a) removes the pattern. The table also dictates the order of work: lock the exposure, take the flat field, register, match focus mechanically, calibrate $k$ — then accumulate.
 
 ---
 
@@ -473,8 +515,7 @@ The pixel-response term comes from independent sensitivity patterns $1+\gamma_j$
 
 Parts of the physical model that the program does not apply yet:
 
-- **Dark-frame subtraction** of $d_i$. The IMX296 has optically masked rows that could track the dark level frame by frame.
-- **Flat-field correction** of the pixel-response non-uniformity $\gamma_j$ — needed to reach the shot-noise limit.
+- **Frame-by-frame dark tracking.** The dark level $d_i$ is subtracted only as a fixed map inside the flat-field correction (step 1a). The IMX296 has optically masked rows that could track it frame by frame.
 - **Normalized degree of polarization** $\Pi = \dfrac{\tilde I_1 - k\tilde I_2}{\tilde I_1 + k\tilde I_2} = \eta\,\dfrac{S_1}{S_0}$, independent of illumination, vignetting and exposure, so comparable between sessions. It needs dark-level subtraction first; otherwise $d_1 + d_2$ in the denominator biases it low in dark areas.
 - **Spatially varying threshold** $T(\mathbf r) = \kappa\sqrt{\Sigma(\mathbf r)}$ with a constant false-alarm rate.
 - **Saving the signed difference** $D$ as data (e.g. 16-bit), not only the colour map of $\lvert D\rvert$.
@@ -511,7 +552,7 @@ Once you add the files, uncomment this block:
 
 **Side navigation.** A collapsible rail switches between the functional sections: Capture, Pipeline, Diff, Focus, Snapshot, Presets and Gallery.
 
-**Capture.** Source selection (camera index or GStreamer pipeline), independent Start/Stop, the flip checkboxes, and exposure controls.
+**Capture.** Source selection (camera index or GStreamer pipeline), independent Start/Stop, the flip checkboxes, exposure controls, and the flat field (step 1a): **Dark frame**, **Flat frame**, the number of frames averaged, **Apply**, **Clear**, and the record of both maps (date, frames, mean level, gain range and noise per camera) with warnings.
 
 **Pipeline.** The T-buffer (step 4) and bilateral strength (step 5), the motion threshold (step 3), and the alignment controls (step 7) — the automatic calibration and the manual 6-DOF dialog.
 
@@ -521,9 +562,33 @@ Once you add the files, uncomment this block:
 
 **Snapshot.** Naming, the choice of which parameters to fold into the filename, and a recent-captures preview.
 
+**Metrics.** Opened from the side rail above **Gallery** and, like it, shown in place of the camera views and the panels; pressing it again returns to the last panel. It holds physical quantities only, CAM1 and CAM2 side by side, refreshed once a second while it is open: the error budget of the difference, PRNU $\gamma$, photon transfer, dark frame, channel balance $k$, the difference, registration, accumulation, exposure and pixels. The line on top gives $\gamma$, $\sigma_\text{res}$ with its largest term, and $k$. **Dark frame** and **Flat frame** are the same captures as in the Capture panel. **Theory** switches the view from the table to pages that derive every metric and show its current value, starting with a diagram of the signal path (◀ ▶ to turn the pages); press it again for the table. **Copy** puts the table on the clipboard as tab-separated text. **Export CSV…** writes a folder `metrics_<date>_<time>` with `summary.csv` (the table) and the per-pixel maps of both cameras, one image row per line: `dark_mean_camN.csv` (dark level $D_{ij}$, DN), `dark_noise_camN.csv` (temporal dark noise $\sigma_{ij}$, DN) and `gamma_camN.csv` ($\gamma_{ij}$ as a fraction, `nan` where left out). Colour frames give one file per channel (`_b`, `_g`, `_r`).
+
+The error budget evaluates eq. (8) and (22) on the live, registered pair (PSF-matched in the Diff view). The three mismatch terms are measured by a least-squares fit over every unclipped pixel,
+
+$$
+D = c_0 + \delta k\,\tilde I_2 - \delta\mathbf r\cdot\nabla B + \tfrac12\Delta\sigma^2\,\nabla^2 B + e, \qquad B = (\tilde I_1 + k\,\tilde I_2)/2,
+$$
+
+after both frames are low-passed by the same Gaussian ($\sigma = 1$ px): a convolution commutes with every term, so the coefficients are unchanged, while pixel noise no longer sits in the regressors and shrinks their coefficients. `test_physics_metrics` checks that known $\delta k$, $\delta\mathbf r$ and $\Delta\sigma^2$ are recovered. The non-uniformity term is $\tfrac{B}{2}\sqrt{\gamma_1^2 + k^2\gamma_2^2}$ in DN ($\approx 0.7\gamma B$), with $\gamma$ replaced by the residual $\varepsilon$ when the flat-field correction is applied. The noise term uses the photon transfer gain $g_i = (\langle\sigma_F^2\rangle - \langle\sigma_D^2\rangle)/\bar S$ from the flat and dark frames: $\sigma^2 = (g_1\tilde I_1 + k^2 g_2\tilde I_2 + \sigma_{D1}^2 + k^2\sigma_{D2}^2)/(2N-1) + (1+k^2)/12$, the last part being the 8-bit output of the running mean. The measured rms of $e$ can be compared with the predicted $\sqrt{\text{PRNU}^2 + \text{noise}^2}$. On a polarized part of the scene the fit takes the polarization for a mismatch, as the calibration of $k$ would.
+
+The dark noise of a pixel is the standard deviation of its value over the $n$ dark frames,
+
+$$
+\sigma_{ij} = \sqrt{\frac{1}{n-1}\sum_{t=1}^{n}\big(D_{ij,t} - D_{ij}\big)^2},
+$$
+
+and the table gives its RMS over the frame, $\sqrt{\langle \sigma_{ij}^2\rangle}$, its median, the mean dark level $\bar D$ and the spatial spread of $D_{ij}$ (dark non-uniformity). The pixel response non-uniformity follows from the flat frame $F_{ij}$ with the dark frame subtracted when it is usable:
+
+$$
+S_{ij} = F_{ij} - D_{ij}, \qquad \bar S = \frac{1}{N}\sum_{ij} S_{ij}, \qquad S_{ij} = \bar S\,(1 + \gamma_{ij}), \qquad \gamma = \sqrt{\frac{1}{N}\sum_{ij}\gamma_{ij}^2}.
+$$
+
+Pixels below a tenth of the mean or at the clip level are left out of $N$ (in colour, $\bar S$ is taken per channel). $\gamma$ is shown on top of the Metrics view, in the flat-field panel and in the error budget. It contains everything that makes $S_{ij}$ differ from $\bar S$: vignetting of the lens and the cube as well as the pixel-to-pixel sensitivity. The averaged frames keep a residual noise $\sigma_{ij}/\sqrt n$, which adds $\varepsilon^2 = \big\langle(\sigma_{F,ij}^2/n_F + \sigma_{D,ij}^2/n_D)/\bar S^2\big\rangle$ to $\gamma^2$; the table also gives $\varepsilon$ and $\sqrt{\gamma^2 - \varepsilon^2}$. With Mono RAW pixels set to luma (3×3 or 5×5) the maps are of filtered pixels, and the filter lowers the pixel-to-pixel part; per-photosite values need **Photosites**.
+
 **Presets.** Save, load and delete named configuration profiles. The channel balance `k` is not part of a preset: it belongs to the rig.
 
-**Floating controls.** Quick-access buttons (stream toggle, snapshot, mode toggle, focus toggle) plus status pills showing live FPS and alignment state. **HK's** opens the Actions & Keybinds menu, **?** the help.
+**Floating controls.** Quick-access buttons (stream toggle, snapshot, mode toggle, focus toggle) plus status pills showing the alignment state and the frame rate. The FPS pill reads `C1 30 FPS · C2 30 FPS · P 30 FPS`: the frames each camera delivers per second and the frame pairs the pipeline processes per second; a value turns amber when its camera falls below 90 % of the requested rate or loses frames, or when the pipeline falls behind the slower camera. Clicking it opens the frame-rate panel for the last 30 s: per line a small chart (requested rate dashed, red dots where frames were lost), min / avg / max, frames lost by each camera and, for the pipeline, the camera frames it did not use and the pairs the display skipped. Each camera view shows its own FPS as well. **HK's** opens the Actions & Keybinds menu, **?** the help.
 
 ---
 
@@ -533,7 +598,7 @@ A snapshot is never just a picture — it's a picture plus a record of how it wa
 
 **Image formats.** You can save the two cameras *combined* into one image, *separately* as two files (`_cam1` / `_cam2`, the **Separate files** option in the Snapshot panel), or save the *difference* map. File names carry a one-second timestamp; a second shot within the same second gets a `_2`, `_3`, … suffix rather than overwriting the first.
 
-**Embedded parameter record.** Every snapshot carries, inside its EXIF `ImageDescription` tag, a JSON record of the full state: capture mode and timestamp, an optional user-supplied name, color mode, flip flags, time-buffer size, motion threshold, fusion state, bilateral filter settings, noise floor, intensity-stretch and peak-tracking flags, the channel balance `k` with its calibration record (`channelBalance`, see step 10) and the clip level (for diff snapshots also the display factor, the DN value at the top of the colour scale, the maximum |D|, the clipped / no-overlap fractions and the sharpness matching), the solved warp matrix and the manual 6-DOF adjustments, per-camera exposure (gain and shutter, and whether they were actually applied), the live sharpness values, the motion-active flag, diff-mode state and the frame count. In short: enough to reproduce the measurement. The record lives in the image file itself, so it cannot be separated from it; the preview window's METADATA panel reads it back, and so do standard tools (`exiftool`, file properties). Non-ASCII text (a Cyrillic snapshot name, say) is stored as JSON `\uXXXX` escapes, since the EXIF text field is ASCII.
+**Embedded parameter record.** Every snapshot carries, inside its EXIF `ImageDescription` tag, a JSON record of the full state: capture mode and timestamp, an optional user-supplied name, color mode, flip flags, time-buffer size, motion threshold, fusion state, bilateral filter settings, noise floor, intensity-stretch and peak-tracking flags, the channel balance `k` with its calibration record (`channelBalance`, see step 10), the flat-field record (`flatField`, step 1a) and the clip level (for diff snapshots also the display factor, the DN value at the top of the colour scale, the maximum |D|, the clipped / no-overlap fractions and the sharpness matching), the solved warp matrix and the manual 6-DOF adjustments, per-camera exposure (gain and shutter, and whether they were actually applied), the live sharpness values, the motion-active flag, diff-mode state and the frame count. In short: enough to reproduce the measurement. The record lives in the image file itself, so it cannot be separated from it; the preview window's METADATA panel reads it back, and so do standard tools (`exiftool`, file properties). Non-ASCII text (a Cyrillic snapshot name, say) is stored as JSON `\uXXXX` escapes, since the EXIF text field is ASCII.
 
 **Embedded EXIF.** The EXIF block is written by a small hand-rolled writer (`exif_writer.cpp`): image description (the record above), make/model, software tag, and exposure time and ISO when manual exposure was applied through libcamera.
 
@@ -541,11 +606,12 @@ A snapshot is never just a picture — it's a picture plus a record of how it wa
 
 ## Implementation notes
 
-- **Threads.** `CameraWorker`, a dedicated `QThread`, grabs both cameras and runs steps 1–6. The main thread does registration, the difference and display. At most one frame pair is in flight: if the interface is still busy, the newest pair is dropped rather than queued, so latency never builds up.
-- **Capture on the Pi.** The ISP delivers BGR directly (`libcamerasrc ! video/x-raw,format=BGR ! appsink`); a software `videoconvert` cost a full core per camera and capped 1456 × 1088 at about 20 fps. Motion detection runs on a ≤ 320 px proxy (full-resolution MOG2 took ~40 ms per frame).
+- **Threads.** Each camera has its own capture thread: it reads frames, converts them to the working format (Mono RAW or Color), applies the flat field (steps 1, 1a) and counts the frames it receives — the per-camera FPS. `CameraWorker`, a dedicated `QThread`, takes the newest frame of each camera once both have a new one and runs steps 2–6; its rate is the pipeline FPS and cannot exceed the slower camera. The per-pixel work of steps 4 and 6 is split into row bands over all cores, both cameras in one pass; the result is identical to the single-threaded computation. A camera frame counts as lost when its arrival leaves a gap of $n$ frame periods at the requested rate ($n - 1$ frames lost); a long interval followed by one shorter than half a period is a late read of a buffered frame, not a loss. Camera frames replaced in the hand-over slot before the pipeline took them count as unused. The main thread does registration, the difference and display. At most one frame pair is in flight: if the interface is still busy, the newest pair is dropped rather than queued, so latency never builds up. A dropped pair still feeds the motion model and the T-buffer but skips the bilateral filter and the sharpness metric, which only serve a pair that is shown.
+- **Capture on the Pi.** Frames are read with GStreamer directly (`libcamerasrc ! … ! appsink`, in `gst_capture.cpp`), not through OpenCV's `VideoCapture`, because the appsink has to declare `GstVideoMeta` support. Without it `libcamerasrc` repacks every ISP buffer into a new one (the ISP pads its rows). Camera buffers are not CPU-cached and read at 0.6–1.1 GB/s per thread, so that repack alone took a full core for two 1456 × 1088 BGR streams. Mono RAW reads each 16-bit Bayer row once into a cached row and converts it there with NEON (1 ms per frame); the 3.2 MB read itself costs 3 ms per frame on an idle system and up to about 9 ms under load, which is most of the capture threads' CPU. Lost frames are counted from the sensor timestamps. A software `videoconvert` is never used: it took a full core per camera. Motion detection runs on a ≤ 320 px proxy made with a whole-number box filter (full-resolution MOG2 took ~40 ms per frame, a fractional `INTER_AREA` resize 6.6 ms).
+- **Memory bandwidth is the limit at 1456 × 1088.** The Pi 5 sustains about 5 GB/s of CPU copying, and the camera front end and the ISP work in the same memory. When the processor takes most of it, in bursts as image processing does, the ISP falls behind and frames are lost before they reach the program. With a bare capture loop and paced background copying, 1 GB/s already cost 0.7 frames per second per camera and 3 GB/s about 4; the raw stream kept all 60 under 3 GB/s. The worker therefore moves as few bytes as it can: one pass of the running mean over a 16-bit accumulator (6 bytes per pixel instead of 14 for OpenCV's two passes over a float buffer), the sharpness metric without a Laplacian image, and the display resize: whole-number halvings, then a [1 2 1]/4 low-pass and `INTER_LINEAR`. `INTER_LINEAR` alone samples single photosites and turns whatever Bayer pattern is left in a Mono RAW frame into a visible grid of dots; the [1 2 1] kernel is zero at that frequency, and the pair costs half of a fractional `INTER_AREA`. Measured with $N = 8$, two 1456 × 1088 streams at 60 fps, a 1280 × 800 window, three runs each: before these changes (ISP grey) the cameras arrived at 33 fps with 27 frames lost per camera per second and 21 pairs/s were processed, at 92 % CPU. Mono RAW now receives 59.9 and 59.4 fps with 0.4 lost and processes 57 pairs/s (56–58) at 82 % CPU; with the window maximized 52 pairs/s. Color stays at 21 pairs/s: BGR is 4.8 MB per frame and three bytes per pixel in every step, and the ISP and its temporal denoise (which cannot be switched off from `libcamerasrc` in libcamera 0.5) need bandwidth of their own. For comparison, summing each 2 × 2 cell into one pixel (728 × 544) ran at 60.0 pairs/s with nothing lost at 39 % CPU.
 - **Registration runs on its own thread**, so a slow solve never stalls capture. The solved matrix is stored in the settings file and restored on the next launch (the **Remember** checkbox).
-- **Rendering.** Each frame is downscaled once to the view size and drawn 1:1 by a raster `ImageView`; there is deliberately no `QOpenGLWidget`, which forced GL composition of the whole window on every frame.
-- **Resource monitor.** A CPU/temperature pill in the top bar (amber at 70 °C, high load or a frequency cap; red at 80 °C, throttling or under-voltage). Click it for per-core load, app / GUI / camera-thread CPU, ARM clock, fan speed, Raspberry Pi throttle flags, RAM and camera / shown / dropped FPS.
+- **Rendering.** Each frame is halved by 2 × 2 averaging while it stays at least twice the view size, area-resampled to the view size and drawn 1:1 by a raster `ImageView`; there is deliberately no `QOpenGLWidget`, which forced GL composition of the whole window on every frame.
+- **Resource monitor.** A CPU/temperature pill in the top bar (amber at 70 °C, high load or a frequency cap; red at 80 °C, throttling or under-voltage). Click it for per-core load, app / GUI / pipeline-thread CPU, ARM clock, fan speed, Raspberry Pi throttle flags, RAM and the FPS of each camera, of the pipeline and of the display.
 
 ---
 
@@ -557,7 +623,7 @@ A snapshot is never just a picture — it's a picture plus a record of how it wa
 | Build system | CMake 3.16 or newer |
 | Qt 6 | `Core`, `Gui`, `Widgets`, `Charts`, `OpenGL`, `OpenGLWidgets` (and `DataVisualization` for the integrated surface viewer) |
 | OpenCV 4.x or 5.x | `core`, `imgproc`, `video` (background segmentation), `videoio`, `features2d`/`calib3d` (alignment) |
-| Raspberry Pi only | `libcamera`, `gstreamer1.0` |
+| Raspberry Pi only | `libcamera`, `gstreamer1.0`, and the GStreamer development files (`libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`) for the direct capture path; without them CMake falls back to OpenCV `VideoCapture`, which is slower and has no raw mode |
 
 > On Windows the bundled `CMakeLists.txt` defaults `Qt6_DIR` and `OpenCV_DIR` to local install paths: `D:/Qt/6.11.1/msvc2022_64` + `D:/opencv/build` for MSVC, `D:/Qt/6.11.1/mingw_64` + `D:/opencv/build_mingw/install` for MinGW. Adjust these to your machine, or pass them on the command line as shown below.
 
@@ -584,7 +650,7 @@ On Windows the build automatically runs `windeployqt` and copies the required Op
 
 ### Windows 11 (MinGW, no Visual Studio)
 
-The Qt installer ships MinGW (`D:\Qt\Tools\mingw1310_64`), CMake and Ninja. The OpenCV prebuilt is an MSVC build and cannot be linked with MinGW, so OpenCV is built once from `D:\opencv\sources` into `D:\opencv\build_mingw\install` with the same MinGW (CMake, `-G Ninja`, `BUILD_opencv_world=OFF`, `CMAKE_INSTALL_PREFIX` set to that folder). Then:
+The Qt installer ships MinGW (`D:\Qt\Tools\mingw1310_64`), CMake and Ninja. The OpenCV prebuilt is an MSVC build and cannot be linked with MinGW, so OpenCV is built once from `D:\opencv\sources` into `D:\opencv\build_mingw\install` with the same MinGW (CMake, `-G Ninja`, `BUILD_opencv_world=OFF`, `CPU_BASELINE=SSE3`, `CMAKE_INSTALL_PREFIX` set to that folder). Keep the SSE3 baseline: with a higher one (AVX2) OpenCV fails to load on processors without that instruction set and the app stops at start with error 0xc0000142; faster code paths are still chosen at run time. Then:
 
 ```cmd
 cmake --preset mingw-release
@@ -620,7 +686,7 @@ cd ~/DualCam
 bash setup-pi.sh --update
 ```
 
-**What the script installs.** `build-essential cmake ninja-build`, `qt6-base-dev qt6-charts-dev`, Qt Data Visualization — `qt6-datavisualization-dev` on Bookworm (Debian 12), `qt6-datavis3d-dev` on Trixie (Debian 13); the script picks whichever exists — `libopencv-dev`, the GStreamer base and good plugins, and `gstreamer1.0-libcamera` (the `libcamerasrc` element) and `rpicam-apps` if they are missing. To do it by hand, install the same packages and build as for Linux above.
+**What the script installs.** `build-essential cmake ninja-build`, `qt6-base-dev qt6-charts-dev`, Qt Data Visualization — `qt6-datavisualization-dev` on Bookworm (Debian 12), `qt6-datavis3d-dev` on Trixie (Debian 13); the script picks whichever exists — `libopencv-dev`, the GStreamer base and good plugins and their development files, and `gstreamer1.0-libcamera` (the `libcamerasrc` element) and `rpicam-apps` if they are missing. To do it by hand, install the same packages and build as for Linux above.
 
 **After installing.** Settings live in `~/.config`, separately from any other computer: calibrate the alignment and `k` on the Pi itself, with its own cameras and the exposure you will measure with.
 
@@ -645,14 +711,21 @@ DualCam/
 ├── main.cpp              # Application entry point
 ├── mainwindow.h/.cpp     # UI, rendering, analysis, presets, hotkeys,
 │                         #   plus the CameraWorker capture/processing thread
+├── bayer_mono.h/.cpp     # Mono RAW: Bayer frame to grey (Sharp / Smooth / Photosites)
+├── gst_capture.h/.cpp    # Direct GStreamer (libcamerasrc) capture, Linux only
+├── physics_metrics.h/.cpp # Fit of the error budget (8) to the live difference
+├── pipeline_diagram.h/.cpp # Signal-path diagram of the Theory pages
 ├── exif_writer.h/.cpp    # Minimal JPEG EXIF reader/writer
 ├── resource_monitor.h/.cpp # CPU / temperature / throttling / FPS sampling
 ├── viewer_*.cpp/.h        # Auxiliary profile / surface viewers (optional target)
 ├── test_exif.cpp         # EXIF round-trip test target
+├── test_bayer_mono.cpp   # Mono RAW conversion test target
+├── test_physics_metrics.cpp # Error-budget fit test target
 ├── CMakeLists.txt        # Build configuration
 ├── CMakePresets.json     # CMake preset definitions
 ├── setup-pi.sh           # One-command install and build on Raspberry Pi OS
-├── resources.qrc         # Qt resources (icons)
+├── resources.qrc         # Qt resources (icon, interface font)
+├── fonts/                # IBM Plex Sans and IBM Plex Math (SIL OFL 1.1), built into the binary
 ├── appicon.rc            # Windows icon resource
 └── icon.ico / icon.png   # Application icon
 ```
@@ -669,11 +742,11 @@ The bulk of the application lives in `mainwindow.cpp` — it owns the window, th
 
 **Automatic alignment fails or looks wrong.** Feature-based registration needs texture to lock onto. On low-contrast or near-identical scenes it can fail the internal sanity check; fall back to the manual 6-DOF dialog and align by eye.
 
-**Low frame rate or a hot Pi.** Open the resource monitor (click the CPU pill). If `camera` FPS is below the requested rate while `CAM` thread CPU is near 100 %, the per-frame processing is the limit — the bilateral filter is the most expensive option. `THROT now: throttled` or a temperature above 80 °C means the SoC is being slowed down: improve cooling. `under-voltage` means the power supply is too weak.
+**Low frame rate or a hot Pi.** Click the FPS pill for the frame-rate panel and the CPU pill for the resource monitor. If a camera (`CAM1`, `CAM2`) delivers less than the requested rate, the sensor or its capture thread is the limit (a shutter longer than the frame period lowers the rate on purpose, see step 17). If both cameras keep up but `P` (`pipeline` in the overlay) is lower while `PIPE` thread CPU is near 100 %, the per-frame processing is the limit — the bilateral filter is the most expensive option. `THROT now: throttled` or a temperature above 80 °C means the SoC is being slowed down: improve cooling. `under-voltage` means the power supply is too weak.
 
 **Manual exposure has no effect.** Gain and shutter are passed to the sensors through the libcamera pipeline, so they apply to the Pi's CSI cameras only. USB / DirectShow / V4L2 cameras (the fallback path, e.g. on Windows) keep their own exposure; the status bar says so when you change it.
 
-**The difference of an unpolarized scene is not zero.** Work through the [error budget](#error-budget) in order. Lock the exposure (MAN, same gain and shutter for both cameras), register the channels, then press **Calibrate k** on a matte, evenly lit, unpolarized target. If the line under `k` says *Exposure changed since calibration*, calibrate again. Bright outlines that remain are a focus mismatch (step 8); a fine fixed pattern proportional to brightness is pixel-response non-uniformity. Saturated areas are zero by construction once both cameras clip.
+**The difference of an unpolarized scene is not zero.** Work through the [error budget](#error-budget) in order. Lock the exposure (MAN, same gain and shutter for both cameras), register the channels, then press **Calibrate k** on a matte, evenly lit, unpolarized target. If the line under `k` says *Exposure changed since calibration*, calibrate again. Bright outlines that remain are a focus mismatch (step 8); a fine fixed pattern proportional to brightness, or a residual growing towards the edges, is pixel-response non-uniformity and vignetting: take a flat field (step 1a) and calibrate `k` again. Saturated areas are zero by construction once both cameras clip.
 
 **The difference map is all noise.** Raise the noise floor in the Diff panel (step 12), and make sure the two streams are registered first — an unregistered difference is dominated by registration error, not by the signal you care about.
 

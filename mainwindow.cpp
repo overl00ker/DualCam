@@ -68,6 +68,12 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QMutexLocker>
+#include <QTreeWidget>
+#include <QHeaderView>
+#include <QScrollBar>
+#include <QClipboard>
+#include <QFileDialog>
+#include <QSet>
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -79,13 +85,25 @@
 
 #include <iostream>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
 #ifdef Q_OS_LINUX
 #include <unistd.h>
 #include <sys/syscall.h>
 #endif
+#include "bayer_mono.h"
+#include "pipeline_diagram.h"
+#ifdef DUALCAM_HAVE_GST
+#include "gst_capture.h"
+#endif
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <vector>
 #include <limits>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <array>
 
@@ -175,14 +193,14 @@ void ImageView::paintEvent(QPaintEvent*)
 
             p.setRenderHint(QPainter::Antialiasing, true);
 
-            QFont fId("Space Mono");
+            QFont fId("IBM Plex Sans");
             fId.setPointSize(11);
             fId.setBold(true);
             fId.setLetterSpacing(QFont::AbsoluteSpacing, 2.0);
             QFontMetrics fmId(fId);
             int idH = fmId.height();
 
-            QFont fStat("Space Mono");
+            QFont fStat("IBM Plex Sans");
             fStat.setPointSize(8);
             fStat.setLetterSpacing(QFont::AbsoluteSpacing, 1.5);
             QFontMetrics fmStat(fStat);
@@ -233,7 +251,7 @@ void ImageView::paintEvent(QPaintEvent*)
     if (!m_overlayText.isEmpty()) {
 
         QFont f = p.font();
-        f.setFamily("Space Mono");
+        f.setFamily("IBM Plex Sans");
         f.setPointSize(9);
         f.setBold(true);
         f.setLetterSpacing(QFont::AbsoluteSpacing, 1.0);
@@ -252,7 +270,7 @@ void ImageView::paintEvent(QPaintEvent*)
     if (!m_scaleRamp.isNull() && m_scaleMax > 0.0) {
         p.setRenderHint(QPainter::Antialiasing, true);
         QFont f = p.font();
-        f.setFamily("Space Mono");
+        f.setFamily("IBM Plex Sans");
         f.setPointSize(8);
         f.setBold(false);
         f.setLetterSpacing(QFont::AbsoluteSpacing, 0.0);
@@ -350,6 +368,26 @@ bool CameraWorker::startCameras(const std::string& pipe1, const std::string& pip
     Q_UNUSED(w); Q_UNUSED(h);
     stopCameras();
     m_nominalIntervalMs = fps > 0 ? 1000.0 / fps : 0.0;
+#ifdef DUALCAM_HAVE_GST
+    for (int i = 0; i < 2; ++i) {
+        std::string err;
+        m_gst[i] = std::make_unique<GstCapture>();
+        {
+            QMutexLocker lock(&m_balanceMutex);
+            m_gst[i]->setBayerGains(m_bayerGains[i]);
+        }
+        {
+            QMutexLocker lock(&m_paramMutex);
+            m_gst[i]->setLumaRadius(m_params.lumaRadius);
+        }
+        if (!m_gst[i]->open(i == 0 ? pipe1 : pipe2, &err)) {
+            emit cameraError(QString("Failed to open GStreamer pipeline for CAM%1: %2")
+                                 .arg(i + 1).arg(QString::fromStdString(err)));
+            for (auto& g : m_gst) g.reset();
+            return false;
+        }
+    }
+#else
     m_cap1.open(pipe1, cv::CAP_GSTREAMER);
     m_cap2.open(pipe2, cv::CAP_GSTREAMER);
     if (!m_cap1.isOpened() || !m_cap2.isOpened()) {
@@ -358,6 +396,7 @@ bool CameraWorker::startCameras(const std::string& pipe1, const std::string& pip
         m_cap2.release();
         return false;
     }
+#endif
     launch();
     return true;
 }
@@ -412,11 +451,18 @@ void CameraWorker::stopCameras() {
     }
     if (m_cap1.isOpened()) m_cap1.release();
     if (m_cap2.isOpened()) m_cap2.release();
+#ifdef DUALCAM_HAVE_GST
+    for (auto& g : m_gst) g.reset();
+#endif
 }
 void CameraWorker::setParams(const WorkerParams& p) {
     m_paramMutex.lock();
     m_params = p;
     m_paramMutex.unlock();
+#ifdef DUALCAM_HAVE_GST
+    for (auto& g : m_gst)
+        if (g) g->setLumaRadius(p.lumaRadius);
+#endif
 }
 void CameraWorker::setFlatField(const std::array<cv::Mat, 2>& gain, const std::array<cv::Mat, 2>& offset) {
     QMutexLocker lock(&m_paramMutex);
@@ -465,12 +511,54 @@ void CameraWorker::accumulateField(int cam, const cv::Mat& frame) {
     lock.unlock();
     emit fieldCaptured(kind, frames, sums[0], squares[0], sums[1], squares[1]);
 }
+void CameraWorker::setBayerGains(const std::array<BayerGains, 2>& gains) {
+    {
+        QMutexLocker lock(&m_balanceMutex);
+        m_bayerGains = gains;
+    }
+#ifdef DUALCAM_HAVE_GST
+    for (int i = 0; i < 2; ++i)
+        if (m_gst[i]) m_gst[i]->setBayerGains(gains[i]);
+#endif
+}
+void CameraWorker::startBayerBalance(int frames) {
+    QMutexLocker lock(&m_balanceMutex);
+    m_balanceTarget = std::max(0, frames);
+    m_balanceCount = {};
+    m_balanceSum = {};
+    m_balanceCells = {};
+    m_balanceAllCells = {};
+}
+bool CameraWorker::balanceWanted(int cam) {
+    QMutexLocker lock(&m_balanceMutex);
+    return m_balanceTarget > 0 && m_balanceCount[cam] < m_balanceTarget;
+}
+void CameraWorker::accumulateBayerBalance(int cam, const BayerStats& stats) {
+    QMutexLocker lock(&m_balanceMutex);
+    if (m_balanceTarget <= 0 || m_balanceCount[cam] >= m_balanceTarget) return;
+    for (int i = 0; i < 4; ++i) m_balanceSum[cam][i] += stats.sum[size_t(i)];
+    m_balanceCells[cam] += stats.cells;
+    m_balanceAllCells[cam] += stats.allCells;
+    ++m_balanceCount[cam];
+    if (m_balanceCount[0] < m_balanceTarget || m_balanceCount[1] < m_balanceTarget) return;
+
+    std::array<QList<double>, 2> levels;
+    std::array<double, 2> used{};
+    for (int c = 0; c < 2; ++c) {
+        const double n = m_balanceCells[c];
+        for (int i = 0; i < 4; ++i) levels[c] << (n > 0 ? m_balanceSum[c][i] / n : 0.0);
+        used[c] = m_balanceAllCells[c] > 0 ? n / m_balanceAllCells[c] : 0.0;
+    }
+    m_balanceTarget = 0;
+    lock.unlock();
+    emit bayerBalanceMeasured(levels[0], levels[1], used[0], used[1]);
+}
 cv::Mat CameraWorker::toWorkingFormat(const cv::Mat& frame, ColorMode mode) {
     if (frame.empty()) return frame;
     cv::Mat res = frame;
-    if (mode == ColorMode::GRAY_CV || mode == ColorMode::GRAY_NATIVE) {
+    if (mode == ColorMode::MONO_RAW) {
         if (frame.channels() == 3) cv::cvtColor(frame, res, cv::COLOR_BGR2GRAY);
-    } else if (frame.channels() == 1 && mode == ColorMode::COLOR) {
+    } else if (frame.channels() == 1) {
         cv::cvtColor(frame, res, cv::COLOR_GRAY2BGR);
     }
     return res;
@@ -483,8 +571,9 @@ double CameraWorker::detectMotion(const cv::Mat& frame) {
     cv::Mat src = frame;
     const int side = std::max(frame.cols, frame.rows);
     if (side > kProxySide) {
-        const double k = double(kProxySide) / side;
-        cv::resize(frame, src, cv::Size(), k, k, cv::INTER_AREA);
+        const int f = (side + kProxySide - 1) / kProxySide;
+        cv::resize(frame(cv::Rect(0, 0, frame.cols - frame.cols % f, frame.rows - frame.rows % f)), src,
+                   cv::Size(frame.cols / f, frame.rows / f), 0, 0, cv::INTER_AREA);
     }
     cv::Mat fgMask;
     m_bgSubtractor->apply(src, fgMask, 0.01);
@@ -501,17 +590,93 @@ static void forEachRowBand(const std::array<cv::Mat, 2>& frames, const Fn& fn)
         if (r.end > rows0) fn(1, cv::Range(std::max(r.start, rows0) - rows0, r.end - rows0));
     }, std::max(2, 4 * cv::getNumThreads()));
 }
+static void runningMeanRow(const uchar* src, uint16_t* ema, uchar* dst, int n, float a)
+{
+    const float b = 1.0f - a, a256 = 256.0f * a;
+    int x = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t va = vdupq_n_f32(a256), vb = vdupq_n_f32(b), inv = vdupq_n_f32(1.0f / 256.0f);
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16_t s8 = vld1q_u8(src + x);
+        const uint16x8_t slo = vmovl_u8(vget_low_u8(s8)), shi = vmovl_u8(vget_high_u8(s8));
+        const uint16x8_t elo = vld1q_u16(ema + x), ehi = vld1q_u16(ema + x + 8);
+        const uint16x4_t s[4] = {vget_low_u16(slo), vget_high_u16(slo), vget_low_u16(shi), vget_high_u16(shi)};
+        const uint16x4_t e[4] = {vget_low_u16(elo), vget_high_u16(elo), vget_low_u16(ehi), vget_high_u16(ehi)};
+        uint32x4_t eo[4];
+        int32x4_t r[4];
+        for (int k = 0; k < 4; ++k) {
+            const float32x4_t v = vaddq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(e[k])), vb),
+                                            vmulq_f32(vcvtq_f32_u32(vmovl_u16(s[k])), va));
+            eo[k] = vcvtnq_u32_f32(v);
+            r[k] = vcvtnq_s32_f32(vmulq_f32(v, inv));
+        }
+        vst1q_u16(ema + x, vcombine_u16(vqmovn_u32(eo[0]), vqmovn_u32(eo[1])));
+        vst1q_u16(ema + x + 8, vcombine_u16(vqmovn_u32(eo[2]), vqmovn_u32(eo[3])));
+        const int16x8_t p0 = vcombine_s16(vqmovn_s32(r[0]), vqmovn_s32(r[1]));
+        const int16x8_t p1 = vcombine_s16(vqmovn_s32(r[2]), vqmovn_s32(r[3]));
+        vst1q_u8(dst + x, vcombine_u8(vqmovun_s16(p0), vqmovun_s16(p1)));
+    }
+#endif
+    for (; x < n; ++x) {
+        const float v = ema[x] * b + src[x] * a256;
+        ema[x] = cv::saturate_cast<uint16_t>(v);
+        dst[x] = cv::saturate_cast<uchar>(v / 256.0f);
+    }
+}
+
+static void laplacianRowSums(const uchar* up, const uchar* c, const uchar* dn, int w, int step,
+                             qint64& sum, qint64& sumSq)
+{
+    auto at = [&](int x) {
+        const int l = x - step >= 0 ? x - step : x + step;
+        const int r = x + step < w ? x + step : x - step;
+        const int v = int(up[x]) + dn[x] + c[l] + c[r] - 4 * int(c[x]);
+        sum += v;
+        sumSq += qint64(v) * v;
+    };
+    for (int x = 0; x < step; ++x) at(x);
+    int rowSum = 0;
+    qint64 rowSq = 0;
+    for (int x = step; x < w - step; ++x) {
+        const int v = int(up[x]) + dn[x] + c[x - step] + c[x + step] - 4 * int(c[x]);
+        rowSum += v;
+        rowSq += v * v;
+    }
+    sum += rowSum;
+    sumSq += rowSq;
+    for (int x = std::max(step, w - step); x < w; ++x) at(x);
+}
+
 void CameraWorker::applyTemporalDenoise(std::array<cv::Mat, 2>& frames, int bufferSize) {
     if (bufferSize <= 1) return;
     const double alpha = 1.0 / static_cast<double>(bufferSize);
+    const bool all8u = frames[0].depth() == CV_8U && frames[1].depth() == CV_8U;
     std::array<cv::Mat, 2> out;
     std::array<bool, 2> seed{};
     for (int i = 0; i < 2; ++i) {
         if (frames[i].empty()) continue;
-        const int type = CV_MAKETYPE(CV_32F, frames[i].channels());
+        const int type = CV_MAKETYPE(all8u ? CV_16U : CV_32F, frames[i].channels());
         seed[i] = m_ema[i].size() != frames[i].size() || m_ema[i].type() != type;
         if (seed[i]) m_ema[i].create(frames[i].size(), type);
         out[i].create(frames[i].size(), frames[i].type());
+    }
+    if (all8u) {
+        for (int cam = 0; cam < 2; ++cam) {
+            const int n = frames[cam].cols * frames[cam].channels();
+            for (int y = 0; y < frames[cam].rows; ++y) {
+                const uchar* src = frames[cam].ptr<uchar>(y);
+                uint16_t* ema = m_ema[cam].ptr<uint16_t>(y);
+                uchar* dst = out[cam].ptr<uchar>(y);
+                if (seed[cam]) {
+                    for (int x = 0; x < n; ++x) ema[x] = uint16_t(src[x] << 8);
+                    std::memcpy(dst, src, size_t(n));
+                } else {
+                    runningMeanRow(src, ema, dst, n, float(alpha));
+                }
+            }
+        }
+        frames = out;
+        return;
     }
     forEachRowBand(frames, [&](int cam, const cv::Range& rows) {
         const cv::Mat src = frames[cam].rowRange(rows);
@@ -523,7 +688,7 @@ void CameraWorker::applyTemporalDenoise(std::array<cv::Mat, 2>& frames, int buff
     });
     frames = out;
 }
-std::array<double, 2> CameraWorker::calculateFocus(const std::array<cv::Mat, 2>& frames) {
+std::array<double, 2> CameraWorker::calculateFocus(const std::array<cv::Mat, 2>& frames, bool mosaic) {
     std::array<cv::Mat, 2> gray;
     for (int i = 0; i < 2; ++i) {
         if (frames[i].channels() == 3) cv::cvtColor(frames[i], gray[i], cv::COLOR_BGR2GRAY);
@@ -531,7 +696,28 @@ std::array<double, 2> CameraWorker::calculateFocus(const std::array<cv::Mat, 2>&
     }
     std::mutex sumMutex;
     std::array<double, 2> sum{}, sumSq{};
-    forEachRowBand(gray, [&](int cam, const cv::Range& rows) {
+    const int step = mosaic ? 2 : 1;
+    const bool fused = gray[0].depth() == CV_8U && gray[1].depth() == CV_8U
+                       && std::min({gray[0].rows, gray[0].cols, gray[1].rows, gray[1].cols}) >= 2 * step + 1;
+    if (fused) {
+        const int rows0 = gray[0].rows;
+        cv::parallel_for_(cv::Range(0, rows0 + gray[1].rows), [&](const cv::Range& r) {
+            std::array<qint64, 2> s{}, q{};
+            for (int row = r.start; row < r.end; ++row) {
+                const int cam = row < rows0 ? 0 : 1, y = cam ? row - rows0 : row, h = gray[cam].rows;
+                const int up = y - step >= 0 ? y - step : y + step;
+                const int dn = y + step < h ? y + step : y - step;
+                laplacianRowSums(gray[cam].ptr<uchar>(up), gray[cam].ptr<uchar>(y), gray[cam].ptr<uchar>(dn),
+                                 gray[cam].cols, step, s[cam], q[cam]);
+            }
+            std::lock_guard<std::mutex> lock(sumMutex);
+            for (int i = 0; i < 2; ++i) {
+                sum[i] += double(s[i]);
+                sumSq[i] += double(q[i]);
+            }
+        }, 2);
+    }
+    if (!fused) forEachRowBand(gray, [&](int cam, const cv::Range& rows) {
         cv::Mat laplacian;
         cv::Laplacian(gray[cam].rowRange(rows), laplacian, gray[cam].depth() == CV_8U ? CV_16S : CV_64F);
         const double s = cv::sum(laplacian)[0];
@@ -566,27 +752,61 @@ static cv::Mat applyFlatField(const cv::Mat& raw, const cv::Mat& gain, const cv:
     return out;
 }
 
+bool CameraWorker::readFrame(int cam, cv::Mat& frame, qint64& ptsNs, BayerStats* stats) {
+    ptsNs = -1;
+#ifdef DUALCAM_HAVE_GST
+    if (m_gst[cam]) {
+        int64_t pts = -1;
+        const bool ok = m_gst[cam]->read(frame, pts, 100, stats);
+        ptsNs = pts;
+        return ok;
+    }
+#endif
+    if (stats) *stats = BayerStats();
+    cv::VideoCapture& cap = cam == 0 ? m_cap1 : m_cap2;
+    if (cap.read(frame) && !frame.empty()) return true;
+    QThread::msleep(10);
+    return false;
+}
+
 void CameraWorker::grabLoop(int cam) {
     using Clock = std::chrono::steady_clock;
-    cv::VideoCapture& cap = cam == 0 ? m_cap1 : m_cap2;
-    int failedReads = 0;
+    Clock::time_point lastFrame = Clock::now();
+    bool stallReported = false;
     Clock::time_point lastArrival;
+    qint64 lastPts = -1;
     std::array<double, 15> intervals{};
     int intervalCount = 0;
     qint64 suspected = 0;
     cv::Mat raw;
     while (m_running) {
-        if (!cap.read(raw) || raw.empty()) {
-            if (++failedReads == 200)
-                emit cameraError(QString("CAM%1 stream stalled: no frames are arriving").arg(cam + 1));
-            QThread::msleep(10);
+        qint64 pts = -1;
+        BayerStats stats;
+        const bool wantStats = balanceWanted(cam);
+        if (!readFrame(cam, raw, pts, wantStats ? &stats : nullptr) || raw.empty()) {
+            if (!stallReported && Clock::now() - lastFrame > std::chrono::seconds(2)) {
+                stallReported = true;
+                QString why;
+#ifdef DUALCAM_HAVE_GST
+                if (m_gst[cam]) why = QString::fromStdString(m_gst[cam]->takeError());
+#endif
+                emit cameraError(QString("CAM%1 stream stalled: no frames are arriving").arg(cam + 1)
+                                 + (why.isEmpty() ? QString() : " (" + why + ")"));
+            }
             continue;
         }
-        failedReads = 0;
+        stallReported = false;
         m_statCam[cam].fetch_add(1);
 
         const Clock::time_point now = Clock::now();
-        if (lastArrival != Clock::time_point()) {
+        lastFrame = now;
+        if (pts >= 0 && m_nominalIntervalMs > 0.0) {
+            if (lastPts >= 0) {
+                const qint64 missed = std::llround((pts - lastPts) / 1e6 / m_nominalIntervalMs) - 1;
+                if (missed > 0) m_statLost[cam].fetch_add(missed);
+            }
+            lastPts = pts;
+        } else if (lastArrival != Clock::time_point()) {
             const double dt = std::chrono::duration<double, std::milli>(now - lastArrival).count();
             intervals[intervalCount++ % intervals.size()] = dt;
             double period = m_nominalIntervalMs;
@@ -611,6 +831,7 @@ void CameraWorker::grabLoop(int cam) {
         m_paramMutex.unlock();
 
         cv::Mat frame = toWorkingFormat(raw, mode);
+        if (wantStats) accumulateBayerBalance(cam, stats);
         accumulateField(cam, frame);
         if (!gain.empty() && frame.depth() == CV_8U && gain.size() == frame.size()
             && gain.channels() == frame.channels())
@@ -687,7 +908,13 @@ void CameraWorker::run() {
             }
         }
 
-        const std::array<double, 2> focus = calculateFocus(f);
+#ifdef DUALCAM_HAVE_GST
+        const bool mosaic = p.colorMode == ColorMode::MONO_RAW && p.lumaRadius == 0 && m_gst[0]
+                            && f[0].channels() == 1;
+#else
+        const bool mosaic = false;
+#endif
+        const std::array<double, 2> focus = calculateFocus(f, mosaic);
 
         m_pendingFrames.fetch_add(1);
         emit framesProcessed(f[0], f[1], focus[0], focus[1], motionDetected, m_frameCount);
@@ -992,8 +1219,8 @@ static void setPillState(QLabel* lbl, const char* state, const QString& text = Q
 static QFont monoFont(int pixelSize, bool bold)
 {
     QFont f;
-    f.setFamilies({"Space Mono", "JetBrains Mono", "Consolas", "DejaVu Sans Mono", "Liberation Mono"});
-    f.setStyleHint(QFont::Monospace);
+    f.setFamilies({"IBM Plex Sans", "Segoe UI", "DejaVu Sans"});
+    f.setStyleHint(QFont::SansSerif);
     f.setPixelSize(pixelSize);
     f.setBold(bold);
     return f;
@@ -1168,12 +1395,49 @@ static constexpr double kGainMax = 20.0;
 static constexpr int kShutterMinUs = 50;
 static constexpr int kShutterMaxUs = 40000;
 static constexpr int kFrameMarginUs = 500;
+static constexpr int kBayerBalanceFrames = 30;
+static constexpr double kBayerBalanceMinLevel = 10.0;
+static constexpr double kBayerBalanceMinUsed = 0.05;
+static constexpr double kBayerGainMax = 8.0;
+static constexpr double kBayerGainMin = 1.0 / 8.0;
+
+static CameraWorker::BayerGains levelPreserving(CameraWorker::BayerGains g)
+{
+    double inv = 0.0;
+    for (float v : g) inv += 1.0 / v;
+    for (float& v : g) v = float(std::clamp(v * inv / 4.0, kBayerGainMin, kBayerGainMax));
+    return g;
+}
 
 static constexpr int kFpsWindowSeconds = 30;
 static constexpr qint64 kFocusChartIntervalMs = 50;
 
 static constexpr int kFieldFramesDefault = 64;
 static constexpr double kFieldDeadFraction = 0.1;
+static constexpr double kDarkMaxLevel = 20.0;
+static constexpr double kFlatMaxBadFraction = 0.02;
+
+static ColorMode colorModeFromSetting(const QVariant& v)
+{
+    const QString s = v.toString();
+    return s == "color" || s == "2" ? ColorMode::COLOR : ColorMode::MONO_RAW;
+}
+
+static QString colorModeSetting(ColorMode m)
+{
+    return m == ColorMode::COLOR ? "color" : "mono";
+}
+
+static int monoPixelsFromSetting(const QVariant& v)
+{
+    const QString s = v.toString();
+    return s == "photosites" ? 0 : s == "smooth" ? 1 : 2;
+}
+
+static QString monoPixelsSetting(int radius)
+{
+    return radius == 0 ? "photosites" : radius == 1 ? "smooth" : "sharp";
+}
 
 static QString settingsPath()
 {
@@ -1218,6 +1482,8 @@ MainWindow::MainWindow(QWidget* parent)
         if (m_statusBar) m_statusBar->showMessage(msg, 5000);
     });
     connect(m_worker, &CameraWorker::fieldCaptured, this, &MainWindow::onFieldCaptured, Qt::QueuedConnection);
+    connect(m_worker, &CameraWorker::bayerBalanceMeasured, this, &MainWindow::onBayerBalanceMeasured,
+            Qt::QueuedConnection);
 
     for (const auto& spec : kFilenameParamSpecs) {
         m_paramInName[QString::fromLatin1(spec.key)] = true;
@@ -1272,7 +1538,7 @@ QString MainWindow::styleSheetText() const
         QMainWindow, QWidget#root { background: %1; color: %3; }
         QDialog { background: %2; color: %3; }
         QDialog QLabel { color: %3; background: transparent; }
-        QWidget { color: %3; font-family: 'Inter','Segoe UI Variable','Segoe UI',sans-serif; font-size: 12px; }
+        QWidget { color: %3; font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 12px; }
         QToolTip {
             background: %6; color: %3; border: 1px solid %9; padding: 4px 8px;
             border-radius: 6px; font-size: 11px; font-weight: 500;
@@ -1302,13 +1568,13 @@ QString MainWindow::styleSheetText() const
         QLabel[role="faint"]   { color: %10; font-size: 11px; }
         QLabel[role="title"]   { color: %3;  font-size: 13px; font-weight: 600; }
         QLabel[role="section"] { color: %4;  font-size: 10px; font-weight: 600; letter-spacing: 0.10em; }
-        QLabel[role="hero"]    { color: %3;  font-family: 'Space Mono','JetBrains Mono',monospace; font-size: 22px; font-weight: 700; }
-        QLabel[role="mono"]    { color: %3;  font-family: 'Space Mono','JetBrains Mono',monospace; font-size: 11px; }
+        QLabel[role="hero"]    { color: %3;  font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 22px; font-weight: 700; }
+        QLabel[role="mono"]    { color: %3;  font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 11px; }
 
         QLabel[role="pill"] {
             background: %6; color: %4; border: 1px solid %7;
             border-radius: 9px; padding: 2px 10px;
-            font-family: 'Space Mono','JetBrains Mono',monospace;
+            font-family: 'IBM Plex Sans','Segoe UI',sans-serif;
             font-size: 10px; font-weight: 600; letter-spacing: 0.08em;
         }
         QLabel[role="pill"][pillState="ok"]   { color: #8fe0a4; background: #10291a; border-color: #2a6b40; }
@@ -1386,14 +1652,14 @@ QString MainWindow::styleSheetText() const
             background: %8; color: %3; border: 1px solid %7; border-radius: 6px;
             padding: 4px 8px; min-height: 22px;
             selection-background-color: %5; selection-color: %12;
-            font-family: 'Space Mono','JetBrains Mono',monospace; font-size: 11px;
+            font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 11px;
         }
         QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: %5; }
         QComboBox::drop-down { border: none; width: 18px; }
         QComboBox QAbstractItemView {
             background: %2; color: %3; border: 1px solid %7;
             selection-background-color: %11; selection-color: %3;
-            font-family: 'Space Mono','JetBrains Mono',monospace; font-size: 11px;
+            font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 11px;
         }
 
         QAbstractItemView, QTreeView, QListView, QTableView, QColumnView {
@@ -1454,7 +1720,7 @@ QString MainWindow::styleSheetText() const
         QStatusBar {
             background: %2; color: %4;
             border-top: 1px solid %7;
-            font-family: 'Space Mono','JetBrains Mono',monospace; font-size: 10px;
+            font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 11px;
             min-height: 22px;
         }
         QStatusBar::item { border: none; }
@@ -1603,7 +1869,7 @@ void MainWindow::initUI()
     m_btnExpToggle->setFixedWidth(56);
     m_btnExpToggle->setStyleSheet(QString(
         "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 6px;"
-        " padding: 3px 8px; font-weight: 700; font-size: 10px; letter-spacing: 0.10em; font-family: 'Space Mono',monospace; }"
+        " padding: 3px 8px; font-weight: 700; font-size: 10px; letter-spacing: 0.10em; font-family: 'IBM Plex Sans','Segoe UI',sans-serif; }"
         "QPushButton:checked { background: %4; color: %5; border-color: %4; }")
         .arg(T::bg2).arg(T::text).arg(T::border).arg(T::accent).arg(T::onAccent));
 
@@ -1661,7 +1927,7 @@ void MainWindow::initUI()
     m_lblExposureVals->setProperty("role", "mono");
     m_lblExposureVals->setStyleSheet(QString(
         "QLabel { background: %1; color: %2; border: 1px solid %3; border-radius: 6px;"
-        " padding: 3px 8px; font-family: 'Space Mono',monospace; font-size: 11px; }")
+        " padding: 3px 8px; font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 11px; }")
         .arg(T::bg2).arg(T::text).arg(T::border));
     m_lblExposureVals->setToolTip("Current gain * shutter (manual mode)");
     m_lblExposureVals->setMinimumWidth(160);
@@ -1806,7 +2072,7 @@ void MainWindow::initUI()
     m_btnFloatingPreviewToggle->setCursor(Qt::PointingHandCursor);
     m_btnFloatingPreviewToggle->setFixedSize(32, 32);
     m_btnFloatingPreviewToggle->setStyleSheet(QString(
-        "QPushButton { background: #0c0c0c; color: %1; border: 1px solid %2; border-radius: 8px; font-weight: bold; font-family: 'Space Mono',monospace; }"
+        "QPushButton { background: #0c0c0c; color: %1; border: 1px solid %2; border-radius: 8px; font-weight: bold; font-family: 'IBM Plex Sans','Segoe UI',sans-serif; }"
         "QPushButton:hover { background: #1a1a1a; color: %3; border-color: %4; }")
         .arg(T::textDim, T::border, T::text, T::accent));
     m_btnFloatingPreviewToggle->setToolTip("Show Sidebar");
@@ -1850,7 +2116,7 @@ void MainWindow::initUI()
     m_btnModeToggle->setStyleSheet(QString(
         "QPushButton { background: %1; color: %2; border: 1px solid %3;"
         " border-radius: 13px; padding: 3px 18px; font-weight: 700; font-size: 10px;"
-        " letter-spacing: 0.12em; min-width: 68px; font-family: 'Space Mono',monospace; }"
+        " letter-spacing: 0.12em; min-width: 68px; font-family: 'IBM Plex Sans','Segoe UI',sans-serif; }"
         "QPushButton:hover { background: %4; color: %5; border-color: %4; }")
         .arg(T::accentDim).arg(T::text).arg(T::accent).arg(T::accent).arg(T::onAccent));
     connect(m_btnModeToggle, &QPushButton::clicked, this, [this]() {
@@ -1869,7 +2135,7 @@ void MainWindow::initUI()
         .arg(T::accent).arg(T::accentDim));
     m_fabSnapIcon = addFabIcon(m_btnFabSnapshot, "SNAP", QString(
         "QLabel { background: transparent; color: %1; border: none;"
-        " font-family: 'Space Mono','JetBrains Mono',monospace;"
+        " font-family: 'IBM Plex Sans','Segoe UI',sans-serif;"
         " font-size: 10px; font-weight: 800; letter-spacing: 0.08em; }").arg(T::onAccent));
     connect(m_btnFabSnapshot, &QPushButton::clicked, this, [this]() {
         saveSnapshot();
@@ -1930,6 +2196,7 @@ void MainWindow::initUI()
 
     m_galleryView = buildGalleryView();
     m_workStack->addWidget(m_galleryView);
+    m_workStack->addWidget(buildMetricsTab());
 
     auto fadeInPage = [this](QWidget* w, int durationMs) {
         if (!w) return;
@@ -1998,14 +2265,87 @@ QWidget* MainWindow::buildCaptureTab()
     auto sectionLabel = [this](const QString& t) { return makeSectionLabel(t, this); };
 
     grid->addWidget(sectionLabel("COLOR"), 0, 0);
+    QWidget* modeBox = new QWidget(this);
+    QHBoxLayout* modeLay = new QHBoxLayout(modeBox);
+    modeLay->setContentsMargins(0, 0, 0, 0);
+    modeLay->setSpacing(6);
     m_comboColorMode = new QComboBox(this);
-    m_comboColorMode->addItems({ "Gray Native", "Gray CV", "Color" });
-    m_comboColorMode->setCurrentIndex(1);
+#ifdef DUALCAM_HAVE_GST
+    m_comboColorMode->addItems({ "Mono RAW", "Color" });
+    m_comboColorMode->setItemData(0, "Sensor data without the ISP, at full resolution, black level subtracted,\n"
+                                     "linear in light: one monochrome pixel per photosite, formed as chosen\n"
+                                     "next to it. USB cameras give their luma instead.",
+                                  Qt::ToolTipRole);
+#else
+    m_comboColorMode->addItems({ "Mono", "Color" });
+#endif
+    m_comboColorMode->setItemData(1, "Colour image from the camera's ISP (gamma-encoded, white-balanced).",
+                                  Qt::ToolTipRole);
     connect(m_comboColorMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
+        const ColorMode was = m_colorMode;
         m_colorMode = static_cast<ColorMode>(i);
         pushWorkerParams();
+        if (m_btnBayerBalance) m_btnBayerBalance->setEnabled(m_colorMode == ColorMode::MONO_RAW);
+        if (m_chkBayerBalance) m_chkBayerBalance->setEnabled(m_colorMode == ColorMode::MONO_RAW);
+        if (m_comboMonoPixels) m_comboMonoPixels->setEnabled(m_colorMode == ColorMode::MONO_RAW);
+#ifdef DUALCAM_HAVE_GST
+        if (m_camerasOpen && m_libcameraSession && was != m_colorMode) {
+            m_statusBar->showMessage("Restarting cameras for the new color mode...", 2000);
+            cameraTransition([this]() {
+                closeCameras();
+                openCameras();
+            });
+        }
+#else
+        Q_UNUSED(was);
+#endif
     });
-    grid->addWidget(m_comboColorMode, 1, 0);
+    modeLay->addWidget(m_comboColorMode, 1);
+#ifdef DUALCAM_HAVE_GST
+    m_comboMonoPixels = new QComboBox(this);
+    m_comboMonoPixels->addItems({ "Sharp", "Smooth", "Photosites" });
+    m_comboMonoPixels->setItemData(0, "Every pixel is the luminance at its photosite: the local offset of its colour\n"
+                                      "filter, estimated over 5×5 photosites, is removed. No Bayer pattern for any\n"
+                                      "colour or light. 0.75 of the contrast at half the Nyquist frequency\n"
+                                      "(0.81 diagonally); edges overshoot by 6 %.", Qt::ToolTipRole);
+    m_comboMonoPixels->setItemData(1, "As Sharp, over 3×3 photosites: [1 2 1]⊗[1 2 1]/16. No overshoot at all,\n"
+                                      "0.5 of the contrast at half the Nyquist frequency (0.25 diagonally): the\n"
+                                      "sharpest pattern-free filter without negative weights.", Qt::ToolTipRole);
+    m_comboMonoPixels->setItemData(2, "Every photosite as one pixel, no spatial filtering. The Bayer pattern\n"
+                                      "disappears only for light of the spectrum Balance was measured with\n"
+                                      "(a laser line); colours and other light leave a grid.", Qt::ToolTipRole);
+    connect(m_comboMonoPixels, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
+        const bool wasLuma = m_lumaRadius > 0;
+        m_lumaRadius = i == 0 ? 2 : i == 1 ? 1 : 0;
+        pushWorkerParams();
+        rebuildFlatField();
+        updateKInfo();
+        updateBayerBalanceTip();
+        m_statusBar->showMessage(QString("Pixels: %1. Retake the flat field%2.")
+                                     .arg(m_comboMonoPixels->currentText().toLower())
+                                     .arg(wasLuma != (m_lumaRadius > 0) ? " and recalibrate k" : ""), 6000);
+    });
+    modeLay->addWidget(m_comboMonoPixels);
+    m_chkBayerBalance = new QCheckBox("Balance", this);
+    m_chkBayerBalance->setChecked(true);
+    connect(m_chkBayerBalance, &QCheckBox::toggled, this, [this](bool on) {
+        m_worker->setBayerGains(appliedBayerGains());
+        rebuildFlatField();
+        saveBayerBalance();
+        updateBayerBalanceTip();
+        updateKInfo();
+        m_statusBar->showMessage(on ? "Balance on: the filter gains are applied."
+                                 : m_lumaRadius > 0 ? "Balance off: the four filter colours are weighted equally."
+                                                    : "Balance off: every photosite as measured, the Bayer pattern shows.",
+                                 5000);
+    });
+    m_btnBayerBalance = new QPushButton("Measure", this);
+    connect(m_btnBayerBalance, &QPushButton::clicked, this, &MainWindow::startBayerBalance);
+    modeLay->addWidget(m_chkBayerBalance);
+    modeLay->addWidget(m_btnBayerBalance);
+    updateBayerBalanceTip();
+#endif
+    grid->addWidget(modeBox, 1, 0);
 
     grid->addWidget(sectionLabel("FLIP CAM2"), 0, 1);
     QWidget* flipBox = new QWidget(this);
@@ -2072,7 +2412,8 @@ QWidget* MainWindow::buildCaptureTab()
     connect(m_chkFlatField, &QCheckBox::toggled, this, [this]() { rebuildFlatField(); });
     m_btnFlatDark = new QPushButton("Dark frame", this);
     m_btnFlatDark->setToolTip("Averages the frames with both lenses capped, exposure as for the measurement.\n"
-                              "Optional: without it D = 0 (the libcamera ISP already subtracts the black level).\n"
+                              "Optional: without it D = 0 (the nominal black level is already subtracted).\n"
+                              "A dark frame above 20 DN was taken with light on it and is not used.\n"
                               "Click again to cancel.");
     connect(m_btnFlatDark, &QPushButton::clicked, this, [this]() { startFieldCapture(FieldDark); });
     m_btnFlatFlat = new QPushButton("Flat frame", this);
@@ -2402,7 +2743,7 @@ QWidget* MainWindow::buildDiffTab()
     grid->addWidget(m_spnClipLevel, 3, 1, Qt::AlignTop);
 
     m_lblPeakInfo = new QLabel("", this);
-    m_lblPeakInfo->setStyleSheet(QString("color:%1; font-family:'Space Mono',monospace;").arg(T::warn));
+    m_lblPeakInfo->setStyleSheet(QString("color:%1; font-family:'IBM Plex Sans','Segoe UI',sans-serif;").arg(T::warn));
     grid->addWidget(m_lblPeakInfo, 4, 0, 1, 3);
 
     m_lblDiffInfo = new QLabel(this);
@@ -2881,7 +3222,7 @@ QWidget* MainWindow::buildSideNav()
         b->setStyleSheet(QString(
             "QPushButton { background: transparent; color: %1; border: none;"
             " border-left: 2px solid transparent; border-radius: 6px;"
-            " text-align: left; padding: 0 10px; font-size: 12px; font-weight: 500;"
+            " text-align: left; padding: 0 10px; font-size: 14px; font-weight: 500;"
             " min-height: 28px; }"
             "QPushButton:hover { background: %2; color: %3; }"
             "QPushButton:checked { background: rgba(212, 86, 74, 0.14); color: %3;"
@@ -2910,6 +3251,14 @@ QWidget* MainWindow::buildSideNav()
     sep2->setStyleSheet(QString("color:%1; background:%1; max-height:1px;").arg(T::border));
     lay->addWidget(sep2);
     lay->addSpacing(4);
+
+    NavSpec metricsSpec{ NavItem::Metrics, "M", "Metrics", "Every value the system computes, dark noise and PRNU, full view" };
+    QPushButton* btnMetrics = makeNavButton(metricsSpec);
+    connect(btnMetrics, &QPushButton::clicked, this, [this]() {
+        toggleNavItem(NavItem::Metrics);
+    });
+    m_navButtons.insert(NavItem::Metrics, btnMetrics);
+    lay->addWidget(btnMetrics);
 
     NavSpec gallerySpec{ NavItem::Gallery, "G", "Gallery", "All snapshots, full view" };
     QPushButton* btnGallery = makeNavButton(gallerySpec);
@@ -3002,14 +3351,20 @@ void MainWindow::setNavItem(NavItem item)
                                    : QList<int>{ totalH, 0 });
     };
 
-    if (item == NavItem::Gallery) {
-        if (m_workStack) m_workStack->setCurrentIndex(1);
+    if (m_metricsTimer) {
+        if (item == NavItem::Metrics) m_metricsTimer->start();
+        else m_metricsTimer->stop();
+    }
+
+    if (item == NavItem::Gallery || item == NavItem::Metrics) {
+        if (m_workStack) m_workStack->setCurrentIndex(item == NavItem::Gallery ? 1 : 2);
         animateBottomStack(true);
 
         if (m_btnFabStream)   m_btnFabStream->hide();
         if (m_btnFabSnapshot) m_btnFabSnapshot->hide();
         if (m_btnModeToggle)  m_btnModeToggle->hide();
-        refreshSnapshotPreview();
+        if (item == NavItem::Gallery) refreshSnapshotPreview();
+        else refreshMetrics();
         return;
     }
 
@@ -3043,9 +3398,9 @@ void MainWindow::setNavItem(NavItem item)
 void MainWindow::toggleNavItem(NavItem item)
 {
 
-    if (item == NavItem::Gallery) {
-        if (m_currentNav == NavItem::Gallery) setNavItem(m_lastNonGalleryNav);
-        else                                  setNavItem(NavItem::Gallery);
+    if (item == NavItem::Gallery || item == NavItem::Metrics) {
+        if (m_currentNav == item) setNavItem(m_lastNonGalleryNav);
+        else                      setNavItem(item);
         return;
     }
     if (m_currentNav == item) {
@@ -3735,7 +4090,7 @@ void MainWindow::positionFloatingButtons(bool animate)
     const int w = m_videoArea->width();
     const int h = m_videoArea->height();
     const int pad = 10;
-    const bool camerasHidden = (m_currentNav == NavItem::Gallery);
+    const bool camerasHidden = (m_currentNav == NavItem::Gallery || m_currentNav == NavItem::Metrics);
 
     auto animateButton = [this, animate](QWidget* btn, bool show, const QPoint& targetPos) {
         if (!btn) return;
@@ -4084,6 +4439,7 @@ void MainWindow::updateResourceDisplay(const ResourceStats& st)
                                 "\nClick to toggle the overlay.");
     }
 
+    m_lastResStats = st;
     if (m_fpsPill && m_camerasOpen && st.processedFps >= 0) {
         m_camFps = {st.cam1Fps, st.cam2Fps};
         FpsSample sample;
@@ -4246,9 +4602,20 @@ std::string MainWindow::makeGStreamerPipeline(const QString& cameraId, int width
         controls = " ae-enable=true";
     }
 
-    return QString("libcamerasrc camera-name=%1%5 ! "
-        "video/x-raw, width=%2, height=%3, framerate=%4/1, format=BGR ! "
-        "appsink drop=1 max-buffers=1 sync=false")
+    QString caps = "video/x-raw, width=%2, height=%3, framerate=%4/1, format=BGR";
+#ifdef DUALCAM_HAVE_GST
+    if (m_colorMode == ColorMode::MONO_RAW) {
+        const QSize native = sensorNativeSize();
+        if (native.isValid()) {
+            width = native.width();
+            height = native.height();
+        }
+        caps = "video/x-bayer, width=%2, height=%3, framerate=%4/1, "
+               "format=(string){ bggr16le, rggb16le, gbrg16le, grbg16le }";
+    }
+#endif
+    return QString("libcamerasrc camera-name=%1%5 ! " + caps + " ! "
+        "appsink name=sink drop=1 max-buffers=1 sync=false")
         .arg(cameraId)
         .arg(width)
         .arg(height)
@@ -4368,6 +4735,12 @@ void MainWindow::openCameras()
     m_camerasOpen = true;
     m_requestedFps = reqFps;
     m_libcameraSession = libcamera;
+#ifdef DUALCAM_HAVE_GST
+    if (libcamera && m_colorMode == ColorMode::MONO_RAW && m_lumaRadius == 0 && !m_bayerBalanceWhen.isValid()
+        && m_chkBayerBalance && m_chkBayerBalance->isChecked())
+        m_statusBar->showMessage("Mono RAW: the filter colours are not balanced yet, so the image shows the "
+                                 "Bayer pattern. Point both cameras at an evenly lit target and press Measure.", 10000);
+#endif
 
     if (m_comboCamSet) m_comboCamSet->setEnabled(false);
 
@@ -4538,6 +4911,13 @@ cv::Mat MainWindow::applyDiffView(const cv::Mat& d1, const cv::Mat& d2,
     std::vector<int> rowMax(rows, 0), rowBoth(rows, 0), rowOne(rows, 0), rowInside(rows, 0);
     const float k = static_cast<float>(m_channelK);
     const int noiseFloor = m_noiseFloor, clip = m_clipLevel;
+    std::vector<short> table(256 * 256);
+    for (int a8 = 0; a8 < 256; ++a8)
+        for (int b8 = 0; b8 < 256; ++b8) {
+            int v = cvRound(a8 - k * b8);
+            if (std::abs(v) <= noiseFloor || (a8 >= clip && b8 >= clip)) v = 0;
+            table[size_t(a8) * 256 + size_t(b8)] = static_cast<short>(v);
+        }
     cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             const uchar* pa = ga.ptr<uchar>(y);
@@ -4549,8 +4929,7 @@ cv::Mat MainWindow::applyDiffView(const cv::Mat& d1, const cv::Mat& d2,
                 if (pv && !pv[x]) { pd[x] = 0; continue; }
                 ++inside;
                 const bool c1 = pa[x] >= clip, c2 = pb[x] >= clip;
-                int v = cvRound(pa[x] - k * pb[x]);
-                if (std::abs(v) <= noiseFloor || (c1 && c2)) v = 0;
+                const int v = table[size_t(pa[x]) * 256 + pb[x]];
                 pd[x] = static_cast<short>(v);
                 if (c1 && c2) ++both;
                 else if (c1 || c2) ++one;
@@ -4579,15 +4958,15 @@ cv::Mat MainWindow::applyDiffView(const cv::Mat& d1, const cv::Mat& d2,
     const bool stretch = m_chkStretch && m_chkStretch->isChecked();
     st.gain = (stretch && st.maxValue > 0.0) ? 255.0 / st.maxValue : 1.0;
     st.fullScale = 255.0 / st.gain;
-    const auto& lut = jetLut();
     const float gain = static_cast<float>(st.gain);
-    cv::Mat color(ga.size(), CV_8UC3);
+    std::vector<uchar> toIndex(size_t(std::max(1, int(st.maxValue)) + 1));
+    for (size_t v = 0; v < toIndex.size(); ++v) toIndex[v] = uchar(std::min(255, cvRound(int(v) * gain)));
+    cv::Mat index(ga.size(), CV_8U);
     cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             const short* pd = d.ptr<short>(y);
-            cv::Vec3b* pc = color.ptr<cv::Vec3b>(y);
-            for (int x = 0; x < cols; ++x)
-                pc[x] = lut[std::min(255, cvRound(std::abs(pd[x]) * gain))];
+            uchar* pi = index.ptr<uchar>(y);
+            for (int x = 0; x < cols; ++x) pi[x] = toIndex[size_t(std::abs(pd[x]))];
         }
     });
 
@@ -4595,6 +4974,18 @@ cv::Mat MainWindow::applyDiffView(const cv::Mat& d1, const cv::Mat& d2,
     m_lastDiffA = ga;
     m_lastDiffB = gb;
     m_lastDiffValid = valid;
+    return index;
+}
+
+static cv::Mat colorizeDiff(const cv::Mat& index)
+{
+    const auto& lut = jetLut();
+    cv::Mat color(index.size(), CV_8UC3);
+    for (int y = 0; y < index.rows; ++y) {
+        const uchar* pi = index.ptr<uchar>(y);
+        cv::Vec3b* pc = color.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < index.cols; ++x) pc[x] = lut[pi[x]];
+    }
     return color;
 }
 
@@ -4698,6 +5089,8 @@ void MainWindow::collectKSample()
     rec.spread = medianOf(m_kCalSpreads);
     rec.exposure = exposureSignature();
     rec.flatField = flatFieldSignature();
+    rec.bayerBalance = bayerBalanceSignature();
+    rec.pixelMode = kPixelsSignature();
     rec.frameSize = QSize(m_lastDiffA.cols, m_lastDiffA.rows);
     rec.perFrame = m_kCalSamples;
     const double k = std::clamp(medianOf(m_kCalSamples), m_spnChannelK->minimum(), m_spnChannelK->maximum());
@@ -4754,6 +5147,8 @@ void MainWindow::saveKCalibration()
         s.setValue("pixelSpread", m_kCal.spread);
         s.setValue("exposure", m_kCal.exposure);
         s.setValue("flatField", m_kCal.flatField.isEmpty() ? QString("off") : m_kCal.flatField);
+        s.setValue("bayerBalance", m_kCal.bayerBalance);
+        s.setValue("pixelMode", m_kCal.pixelMode);
         s.setValue("frameWidth", m_kCal.frameSize.width());
         s.setValue("frameHeight", m_kCal.frameSize.height());
         QStringList perFrame;
@@ -4777,6 +5172,9 @@ void MainWindow::loadKCalibration(QSettings& s)
     rec.spread = s.value("pixelSpread", 0.0).toDouble();
     rec.exposure = s.value("exposure").toString();
     rec.flatField = s.value("flatField", "off").toString();
+    rec.bayerBalance = s.value("bayerBalance").toString();
+    rec.pixelMode = s.value("pixelMode", rec.bayerBalance.isEmpty() || rec.bayerBalance == "n/a" ? QString()
+                                                                                          : QString("photosites")).toString();
     rec.frameSize = QSize(s.value("frameWidth", 0).toInt(), s.value("frameHeight", 0).toInt());
     for (const QString& v : s.value("perFrame").toStringList()) rec.perFrame.push_back(v.toDouble());
     s.endGroup();
@@ -4806,6 +5204,11 @@ void MainWindow::updateKInfo()
             warning = "Exposure changed since calibration: recalibrate k.";
         else if ((c.flatField.isEmpty() ? QString("off") : c.flatField) != flatFieldSignature())
             warning = "Flat-field correction changed since calibration: recalibrate k.";
+        else if (!c.pixelMode.isEmpty() && c.pixelMode != kPixelsSignature())
+            warning = QString("k was calibrated on %1, the frames are now %2: recalibrate k.")
+                          .arg(c.pixelMode, kPixelsSignature());
+        else if (!c.bayerBalance.isEmpty() && c.bayerBalance != bayerBalanceSignature())
+            warning = "Filter balance changed since calibration: recalibrate k.";
     } else if (c.source == "manual") {
         text = QString("Entered by hand %1").arg(when);
     } else {
@@ -4942,6 +5345,145 @@ void MainWindow::startFieldCapture(int kind)
                                  : "Flat frame: averaging the uniform target, keep the rig still.");
 }
 
+std::array<CameraWorker::BayerGains, 2> MainWindow::appliedBayerGains() const
+{
+    if (m_chkBayerBalance && !m_chkBayerBalance->isChecked())
+        return {CameraWorker::BayerGains{1, 1, 1, 1}, CameraWorker::BayerGains{1, 1, 1, 1}};
+    return m_bayerGains;
+}
+
+void MainWindow::startBayerBalance()
+{
+    if (m_bayerBalancing) {
+        m_worker->startBayerBalance(0);
+        m_bayerBalancing = false;
+        updateBayerBalanceTip();
+        m_statusBar->showMessage("Balance: cancelled, the gains are unchanged.", 4000);
+        return;
+    }
+    if (!m_camerasOpen || !m_libcameraSession || m_colorMode != ColorMode::MONO_RAW) {
+        m_statusBar->showMessage("Balance: open the cameras in Mono RAW first.", 4000);
+        return;
+    }
+    m_bayerBalancing = true;
+    m_worker->startBayerBalance(kBayerBalanceFrames);
+    updateBayerBalanceTip();
+    m_statusBar->showMessage("Balance: averaging the filter colours, keep the target evenly lit.");
+}
+
+void MainWindow::onBayerBalanceMeasured(const QList<double>& levels1, const QList<double>& levels2,
+                                        double used1, double used2)
+{
+    if (!m_bayerBalancing) return;
+    m_bayerBalancing = false;
+    QStringList done, failed;
+    const std::array<const QList<double>*, 2> levels{&levels1, &levels2};
+    const std::array<double, 2> used{used1, used2};
+    for (int c = 0; c < 2; ++c) {
+        const QList<double>& l = *levels[c];
+        if (used[c] < kBayerBalanceMinUsed) {
+            failed << QString("CAM%1: only %2 % of the frame is neither clipped nor black")
+                          .arg(c + 1).arg(100.0 * used[c], 0, 'f', 1);
+            continue;
+        }
+        const double lo = *std::min_element(l.begin(), l.end());
+        const double hi = *std::max_element(l.begin(), l.end());
+        if (l.size() != 4 || lo < kBayerBalanceMinLevel) {
+            failed << QString("CAM%1 is too dark (%2 DN, needs %3)").arg(c + 1).arg(lo, 0, 'f', 1)
+                          .arg(kBayerBalanceMinLevel, 0, 'f', 0);
+            continue;
+        }
+        Q_UNUSED(hi);
+        CameraWorker::BayerGains g;
+        for (int i = 0; i < 4; ++i) g[i] = float(1.0 / l[i]);
+        m_bayerGains[c] = levelPreserving(g);
+        done << QString("CAM%1 %2 (%3 % of the frame used)").arg(c + 1).arg(QString("%1 / %2 / %3 / %4")
+                                                       .arg(m_bayerGains[c][0], 0, 'f', 3).arg(m_bayerGains[c][1], 0, 'f', 3)
+                                                       .arg(m_bayerGains[c][2], 0, 'f', 3).arg(m_bayerGains[c][3], 0, 'f', 3))
+                    .arg(100.0 * used[c], 0, 'f', 0);
+    }
+    if (!done.isEmpty()) {
+        m_bayerBalanceWhen = QDateTime::currentDateTime();
+        m_bayerBalanceExposure = exposureSignature();
+        if (m_chkBayerBalance && !m_chkBayerBalance->isChecked()) {
+            QSignalBlocker b(m_chkBayerBalance);
+            m_chkBayerBalance->setChecked(true);
+        }
+        m_worker->setBayerGains(appliedBayerGains());
+        rebuildFlatField();
+        saveBayerBalance();
+    }
+    updateBayerBalanceTip();
+    updateKInfo();
+    QString msg = done.isEmpty() ? "Balance: nothing changed." : "Balance: gains " + done.join(", ") + ".";
+    if (!failed.isEmpty()) msg += " " + failed.join(", ") + ", its gains are unchanged.";
+    if (!done.isEmpty()) msg += " Recalibrate k, and retake the flat field if the light has changed.";
+    m_statusBar->showMessage(msg, 12000);
+}
+
+void MainWindow::saveBayerBalance()
+{
+    QSettings s(settingsPath(), QSettings::IniFormat);
+    s.beginGroup("BayerBalance");
+    for (int c = 0; c < 2; ++c) {
+        QStringList g;
+        for (float v : m_bayerGains[c]) g << QString::number(v, 'f', 5);
+        s.setValue(QString("cam%1").arg(c + 1), g.join(','));
+    }
+    s.setValue("when", m_bayerBalanceWhen.toString(Qt::ISODate));
+    s.setValue("exposure", m_bayerBalanceExposure);
+    s.setValue("enabled", !m_chkBayerBalance || m_chkBayerBalance->isChecked());
+    s.endGroup();
+}
+
+void MainWindow::loadBayerBalance(QSettings& s)
+{
+    s.beginGroup("BayerBalance");
+    const QDateTime when = QDateTime::fromString(s.value("when").toString(), Qt::ISODate);
+    for (int c = 0; c < 2 && when.isValid(); ++c) {
+        const QStringList g = s.value(QString("cam%1").arg(c + 1)).toString().split(',');
+        CameraWorker::BayerGains v{1, 1, 1, 1};
+        for (int i = 0; i < 4 && g.size() == 4; ++i) v[i] = std::max(g[i].toFloat(), float(kBayerGainMin));
+        m_bayerGains[c] = levelPreserving(v);
+    }
+    m_bayerBalanceWhen = when;
+    m_bayerBalanceExposure = s.value("exposure").toString();
+    if (m_chkBayerBalance) {
+        QSignalBlocker b(m_chkBayerBalance);
+        m_chkBayerBalance->setChecked(s.value("enabled", true).toBool());
+    }
+    s.endGroup();
+    m_worker->setBayerGains(appliedBayerGains());
+    updateBayerBalanceTip();
+}
+
+void MainWindow::updateBayerBalanceTip()
+{
+    if (!m_btnBayerBalance) return;
+    m_btnBayerBalance->setText(m_bayerBalancing ? "Cancel" : "Measure");
+    if (m_chkBayerBalance)
+        m_chkBayerBalance->setToolTip("Applies the filter gains in Mono RAW. Off: every photosite as measured,\n"
+                                      "so the image carries the Bayer pattern of the four filter colours.");
+    QString tip = "Measures the gains that even out the four Bayer filter colours in Mono RAW. Point both\n"
+                  "cameras at an evenly lit, unpolarized target under the light you measure with,\n"
+                  "30–80 % of full scale, and press. The gains hold for that spectrum: exact for a laser\n"
+                  "line, approximate for white light.";
+    if (m_lumaRadius > 0)
+        tip += "\nWith Sharp or Smooth pixels there is no pattern either way: the gains only weight the\n"
+               "four colours. Evened out under the scene's light they keep colour edges cleanest.";
+    if (m_bayerBalanceWhen.isValid()) {
+        tip += "\n\nBalanced " + m_bayerBalanceWhen.toString("yyyy-MM-dd hh:mm") + ", gains per filter position:";
+        for (int c = 0; c < 2; ++c)
+            tip += QString("\nCAM%1  %2 / %3 / %4 / %5").arg(c + 1)
+                       .arg(m_bayerGains[c][0], 0, 'f', 3).arg(m_bayerGains[c][1], 0, 'f', 3)
+                       .arg(m_bayerGains[c][2], 0, 'f', 3).arg(m_bayerGains[c][3], 0, 'f', 3);
+        if (m_bayerBalanceExposure != exposureSignature()) tip += "\nExposure has changed since.";
+    } else {
+        tip += "\n\nNot balanced yet.";
+    }
+    m_btnBayerBalance->setToolTip(tip);
+}
+
 void MainWindow::onFieldCaptured(int kind, int frames, cv::Mat sum1, cv::Mat sumSq1, cv::Mat sum2, cv::Mat sumSq2)
 {
     if (kind != m_ffCapturing || frames <= 0) return;
@@ -4956,12 +5498,15 @@ void MainWindow::onFieldCaptured(int kind, int frames, cv::Mat sum1, cv::Mat sum
     f.when = QDateTime::currentDateTime();
     f.frames = frames;
     f.exposure = exposureSignature();
+    f.bayerGains = appliedBayerGains();
+    f.pixels = pixelsTag();
     const std::array<cv::Mat, 2> sums{sum1, sum2};
     const std::array<cv::Mat, 2> squares{sumSq1, sumSq2};
     for (int i = 0; i < 2; ++i) {
         f.mean[i] = sums[i] / frames;
         cv::Mat var = squares[i] / frames - f.mean[i].mul(f.mean[i]);
         var = cv::max(var, 0.0);
+        if (frames > 1) cv::sqrt(var * (double(frames) / (frames - 1)), f.sigma[i]);
         cv::Mat stdErr;
         cv::sqrt(var / frames, stdErr);
         std::vector<float> v;
@@ -4987,11 +5532,50 @@ void MainWindow::onFieldCaptured(int kind, int frames, cv::Mat sum1, cv::Mat sum
                   .arg(s.level[0], 0, 'f', 1).arg(s.gainMin[0], 0, 'f', 3).arg(s.gainMax[0], 0, 'f', 3)
                   .arg(s.level[1], 0, 'f', 1).arg(s.gainMin[1], 0, 'f', 3).arg(s.gainMax[1], 0, 'f', 3)
                   .arg(s.noise[0] * 100.0, 0, 'f', 2).arg(s.noise[1] * 100.0, 0, 'f', 2);
-        if (!flatFieldActive()) msg += " Tick Apply to correct the frames, then recalibrate k.";
+        if (s.rejected[0] || s.rejected[1])
+            msg += " Not applied: this is not an evenly lit target (see the flat-field panel).";
+        else if (!flatFieldActive()) msg += " Tick Apply to correct the frames, then recalibrate k.";
         else msg += " Recalibrate k.";
     }
     msg += saveFlatField() ? " Saved." : " Could not save to " + flatFieldDir() + ".";
     m_statusBar->showMessage(msg, 15000);
+}
+
+static cv::Mat toBayerGains(const cv::Mat& map, const std::array<float, 4>& from, const std::array<float, 4>& to)
+{
+    if (map.channels() != 1 || map.depth() != CV_32F || from[0] <= 0.0f || from == to) return map;
+    cv::Mat out = map.clone();
+    for (int y = 0; y < out.rows; ++y) {
+        float* p = out.ptr<float>(y);
+        const int row = (y & 1) * 2;
+        for (int x = 0; x < out.cols; ++x) p[x] *= to[row + (x & 1)] / from[row + (x & 1)];
+    }
+    return out;
+}
+
+void MainWindow::fieldMaps(int cam, cv::Mat& flat, cv::Mat& dark, cv::Mat& flatSigma, cv::Mat& darkSigma,
+                           bool& darkUsed) const
+{
+    flat.release();
+    dark.release();
+    flatSigma.release();
+    darkSigma.release();
+    darkUsed = false;
+    if (!m_ffFlat.valid()) return;
+    const auto gains = appliedBayerGains();
+    const bool perPhotosite = m_ffFlat.pixels == "photosites";
+    auto scaled = [&](const cv::Mat& m, const FieldFrame& f) {
+        return m.empty() || !perPhotosite ? m : toBayerGains(m, f.bayerGains[cam], gains[cam]);
+    };
+    flat = scaled(m_ffFlat.mean[cam], m_ffFlat);
+    if (sameShape(m_ffFlat.sigma[cam], flat)) flatSigma = scaled(m_ffFlat.sigma[cam], m_ffFlat);
+    darkUsed = darkFrameUsable() && sameShape(m_ffDark.mean[cam], flat) && m_ffDark.pixels == m_ffFlat.pixels;
+    if (darkUsed) {
+        dark = scaled(m_ffDark.mean[cam], m_ffDark);
+        if (sameShape(m_ffDark.sigma[cam], flat)) darkSigma = scaled(m_ffDark.sigma[cam], m_ffDark);
+    } else {
+        dark = cv::Mat::zeros(flat.size(), flat.type());
+    }
 }
 
 void MainWindow::rebuildFlatField()
@@ -5003,9 +5587,9 @@ void MainWindow::rebuildFlatField()
     }
     if (m_ffFlat.valid()) {
         for (int i = 0; i < 2; ++i) {
-            const cv::Mat& flat = m_ffFlat.mean[i];
-            const cv::Mat dark = m_ffDark.valid() && sameShape(m_ffDark.mean[i], flat)
-                                     ? m_ffDark.mean[i] : cv::Mat::zeros(flat.size(), flat.type());
+            cv::Mat flat, dark, flatSigma, darkSigma;
+            bool darkUsed = false;
+            fieldMaps(i, flat, dark, flatSigma, darkSigma, darkUsed);
             const cv::Mat signal = flat - dark;
             const double level = meanLevel(signal);
             if (level <= 0.0) continue;
@@ -5024,13 +5608,20 @@ void MainWindow::rebuildFlatField()
                           live.reshape(1));
             m_ffStats.noise[i] = m_ffFlat.noise[i] / level;
             m_ffStats.clipped[i] = cv::countNonZero(flat.reshape(1) >= m_clipLevel - 0.5) / total;
+            if (m_ffStats.dead[i] / total > kFlatMaxBadFraction || m_ffStats.clipped[i] > kFlatMaxBadFraction) {
+                m_ffStats.rejected[i] = true;
+                m_ffGain[i].release();
+                m_ffOffset[i].release();
+            }
         }
     }
-    const bool active = flatFieldActive() && !m_ffGain[0].empty() && !m_ffGain[1].empty();
+    const bool active = flatFieldActive() && m_ffFlat.pixels == pixelsTag()
+                        && !m_ffGain[0].empty() && !m_ffGain[1].empty();
     if (m_worker) {
         m_worker->setFlatField(active ? m_ffGain : std::array<cv::Mat, 2>{},
                                active ? m_ffOffset : std::array<cv::Mat, 2>{});
     }
+    updateSensorMetrics();
     updateFlatInfo();
     updateKInfo();
 }
@@ -5051,6 +5642,19 @@ void MainWindow::clearFlatField()
     m_statusBar->showMessage("Flat field: dark and flat frames deleted, correction off.", 5000);
 }
 
+bool MainWindow::darkFrameUsable() const
+{
+    return m_ffDark.valid()
+           && std::max(meanLevel(m_ffDark.mean[0]), meanLevel(m_ffDark.mean[1])) <= kDarkMaxLevel;
+}
+
+QString MainWindow::bayerBalanceSignature() const
+{
+    if (m_colorMode != ColorMode::MONO_RAW) return "n/a";
+    if (m_chkBayerBalance && !m_chkBayerBalance->isChecked()) return "off";
+    return m_bayerBalanceWhen.isValid() ? "measured " + m_bayerBalanceWhen.toString(Qt::ISODate) : "not measured";
+}
+
 bool MainWindow::flatFieldActive() const
 {
     return m_chkFlatField && m_chkFlatField->isChecked() && m_ffFlat.valid();
@@ -5058,7 +5662,10 @@ bool MainWindow::flatFieldActive() const
 
 QString MainWindow::flatFieldMismatch() const
 {
-    if (!m_ffFlat.valid() || m_frame1.empty() || sameShape(m_ffFlat.mean[0], m_frame1)) return QString();
+    if (!m_ffFlat.valid()) return QString();
+    if (m_ffFlat.pixels != pixelsTag())
+        return QString("the flat was taken as %1, the frames are %2").arg(m_ffFlat.pixels, pixelsTag());
+    if (m_frame1.empty() || sameShape(m_ffFlat.mean[0], m_frame1)) return QString();
     return QString("the flat is %1, the frames are %2").arg(fieldShape(m_ffFlat.mean[0]), fieldShape(m_frame1));
 }
 
@@ -5083,6 +5690,8 @@ void MainWindow::updateFlatInfo()
     };
     setButton(m_btnFlatDark, FieldDark, "Dark frame");
     setButton(m_btnFlatFlat, FieldFlat, "Flat frame");
+    setButton(m_btnMetricsDark, FieldDark, "Dark frame");
+    setButton(m_btnMetricsFlat, FieldFlat, "Flat frame");
     if (m_btnFlatClear) m_btnFlatClear->setEnabled(!m_ffCapturing && (m_ffFlat.valid() || m_ffDark.valid()));
     if (m_spnFlatFrames) m_spnFlatFrames->setEnabled(!m_ffCapturing);
     if (m_chkFlatField) m_chkFlatField->setEnabled(m_ffFlat.valid());
@@ -5098,11 +5707,20 @@ void MainWindow::updateFlatInfo()
                             .arg(i + 1).arg(s.level[i], 0, 'f', 1)
                             .arg(s.gainMin[i], 0, 'f', 3).arg(s.gainMax[i], 0, 'f', 3)
                             .arg(s.noise[i] * 100.0, 0, 'f', 2);
+            if (m_sensorMetrics[i].flat) l += QString("  ·  γ %1 %").arg(m_sensorMetrics[i].gammaRms * 100.0, 0, 'f', 2);
             if (s.dead[i] > 0) l += QString("  ·  %1 dead").arg(s.dead[i]);
             lines << l;
         }
         const QString mismatch = flatFieldMismatch();
         if (!mismatch.isEmpty()) warnings << "Not applied: " + mismatch + ". Measure the flat again.";
+        for (int i = 0; i < 2; ++i) {
+            if (!s.rejected[i]) continue;
+            const double total = double(m_ffFlat.mean[i].total());
+            warnings << QString("Not applied: CAM%1's flat is not flat (%2 % below a tenth of its mean, %3 % clipped). "
+                                "It shows the scene, and dividing by it would erase the scene from every frame. "
+                                "Take it of an opal diffuser or a matte white sheet that fills the view, 50–80 % of full scale.")
+                            .arg(i + 1).arg(100.0 * s.dead[i] / total, 0, 'f', 0).arg(100.0 * s.clipped[i], 0, 'f', 0);
+        }
         if (m_ffFlat.exposure != exposureSignature()) warnings << "Exposure changed since the flat was taken.";
         const double clipped = std::max(s.clipped[0], s.clipped[1]);
         if (clipped > 0.001)
@@ -5118,8 +5736,15 @@ void MainWindow::updateFlatInfo()
         lines << QString("Dark %1  ·  %2 frames  ·  CAM1 %3 DN  ·  CAM2 %4 DN")
                      .arg(m_ffDark.when.toString(fmt)).arg(m_ffDark.frames)
                      .arg(meanLevel(m_ffDark.mean[0]), 0, 'f', 2).arg(meanLevel(m_ffDark.mean[1]), 0, 'f', 2);
+        if (m_sensorMetrics[0].darkSigma && m_sensorMetrics[1].darkSigma)
+            lines.back() += QString("  ·  σ %1 / %2 DN")
+                                .arg(m_sensorMetrics[0].darkNoiseRms, 0, 'f', 2)
+                                .arg(m_sensorMetrics[1].darkNoiseRms, 0, 'f', 2);
         if (m_ffFlat.valid() && !sameShape(m_ffDark.mean[0], m_ffFlat.mean[0]))
             warnings << "The dark frame does not match the flat and is not used.";
+        else if (!darkFrameUsable())
+            warnings << QString("The dark frame is lit (above %1 DN) and is not used: cap both lenses and take it again.")
+                            .arg(kDarkMaxLevel, 0, 'f', 0);
         else if (m_ffDark.exposure != exposureSignature())
             warnings << "Exposure changed since the dark frame was taken.";
     } else {
@@ -5146,6 +5771,9 @@ bool MainWindow::saveFlatField()
             const QString path = QString("%1/%2_cam%3.png").arg(dir, name).arg(i + 1);
             if (f.valid()) ok = writeFieldMap(path, f.mean[i]) && ok;
             else QFile::remove(path);
+            const QString sigmaPath = QString("%1/%2_sigma_cam%3.png").arg(dir, name).arg(i + 1);
+            if (f.valid() && !f.sigma[i].empty()) ok = writeFieldMap(sigmaPath, f.sigma[i]) && ok;
+            else QFile::remove(sigmaPath);
         }
         if (!f.valid()) return;
         s.beginGroup(name);
@@ -5154,6 +5782,12 @@ bool MainWindow::saveFlatField()
         s.setValue("exposure", f.exposure);
         s.setValue("noise1", f.noise[0]);
         s.setValue("noise2", f.noise[1]);
+        s.setValue("pixels", f.pixels);
+        for (int c = 0; c < 2; ++c) {
+            QStringList g;
+            for (float v : f.bayerGains[c]) g << QString::number(v, 'f', 5);
+            s.setValue(QString("bayerGains%1").arg(c + 1), g.join(','));
+        }
         s.endGroup();
     };
     store("flat", m_ffFlat);
@@ -5173,11 +5807,20 @@ void MainWindow::loadFlatField(QSettings& s)
         f.frames = s.value("frames", 0).toInt();
         f.exposure = s.value("exposure").toString();
         f.noise = {s.value("noise1", 0.0).toDouble(), s.value("noise2", 0.0).toDouble()};
+        for (int c = 0; c < 2; ++c) {
+            const QStringList g = s.value(QString("bayerGains%1").arg(c + 1)).toString().split(',');
+            for (int i = 0; i < 4 && g.size() == 4; ++i) f.bayerGains[c][i] = g[i].toFloat();
+        }
+        f.pixels = s.value("pixels", f.bayerGains[0][0] > 0.0f ? "photosites" : "colour").toString();
         s.endGroup();
         if (!f.when.isValid()) return FieldFrame();
         for (int i = 0; i < 2; ++i)
             f.mean[i] = readFieldMap(QString("%1/%2_cam%3.png").arg(dir, name).arg(i + 1));
         if (!f.valid() || !sameShape(f.mean[0], f.mean[1])) return FieldFrame();
+        for (int i = 0; i < 2; ++i) {
+            f.sigma[i] = readFieldMap(QString("%1/%2_sigma_cam%3.png").arg(dir, name).arg(i + 1));
+            if (!sameShape(f.sigma[i], f.mean[i])) f.sigma[i].release();
+        }
         return f;
     };
     m_ffFlat = load("flat");
@@ -5187,6 +5830,1041 @@ void MainWindow::loadFlatField(QSettings& s)
         m_chkFlatField->setChecked(s.value("flatFieldEnabled", false).toBool() && m_ffFlat.valid());
     }
     rebuildFlatField();
+}
+
+cv::Mat MainWindow::gammaMap(int cam, cv::Mat* liveOut, std::vector<double>* levels) const
+{
+    cv::Mat flat, dark, flatSigma, darkSigma;
+    bool darkUsed = false;
+    fieldMaps(cam, flat, dark, flatSigma, darkSigma, darkUsed);
+    if (liveOut) liveOut->release();
+    if (levels) levels->clear();
+    if (flat.empty()) return cv::Mat();
+    const cv::Mat signal = flat - dark;
+    std::vector<cv::Mat> sp, fp;
+    cv::split(signal, sp);
+    cv::split(flat, fp);
+    std::vector<cv::Mat> gp(sp.size()), lp(sp.size());
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (size_t c = 0; c < sp.size(); ++c) {
+        const double level = cv::mean(sp[c])[0];
+        cv::Mat live = (sp[c] > kFieldDeadFraction * level) & (fp[c] < m_clipLevel - 0.5);
+        const double mean = level > 0.0 && cv::countNonZero(live) > 0 ? cv::mean(sp[c], live)[0] : 0.0;
+        if (levels) levels->push_back(mean);
+        if (mean <= 0.0) {
+            gp[c] = cv::Mat(sp[c].size(), CV_32F, cv::Scalar(nan));
+            lp[c] = cv::Mat::zeros(sp[c].size(), CV_8U);
+            continue;
+        }
+        cv::Mat g = sp[c] * (1.0 / mean) - 1.0;
+        g.setTo(nan, live == 0);
+        gp[c] = g;
+        lp[c] = live;
+    }
+    cv::Mat gamma;
+    cv::merge(gp, gamma);
+    if (liveOut) cv::merge(lp, *liveOut);
+    return gamma;
+}
+
+void MainWindow::updateSensorMetrics()
+{
+    for (int i = 0; i < 2; ++i) {
+        SensorMetrics m;
+        if (m_ffDark.valid()) {
+            m.dark = true;
+            cv::Scalar mu, sd;
+            cv::meanStdDev(m_ffDark.mean[i].reshape(1), mu, sd);
+            m.darkMean = mu[0];
+            m.darkSpatial = sd[0];
+            const cv::Mat& sigma = m_ffDark.sigma[i];
+            if (!sigma.empty()) {
+                m.darkSigma = true;
+                const cv::Mat s1 = sigma.reshape(1);
+                m.darkNoiseRms = std::sqrt(cv::mean(s1.mul(s1))[0]);
+                std::vector<float> v;
+                s1.reshape(1, 1).copyTo(v);
+                m.darkNoiseMedian = v.empty() ? 0.0 : medianOf(v);
+            }
+        }
+        if (m_ffFlat.valid()) {
+            cv::Mat live;
+            std::vector<double> levels;
+            const cv::Mat gamma = gammaMap(i, &live, &levels);
+            const int used = gamma.empty() ? 0 : cv::countNonZero(live.reshape(1));
+            if (used > 0) {
+                cv::Mat flat, dark, flatSigma, darkSigma;
+                bool darkUsed = false;
+                fieldMaps(i, flat, dark, flatSigma, darkSigma, darkUsed);
+                const cv::Mat g1 = gamma.reshape(1), l1 = live.reshape(1);
+                m.flat = true;
+                m.darkSubtracted = darkUsed;
+                m.pixels = used;
+                m.excluded = qint64(gamma.total() * gamma.channels()) - used;
+                m.signalMean = cv::mean(cv::Mat(flat - dark).reshape(1), l1)[0];
+                m.gammaRms = std::sqrt(cv::mean(g1.mul(g1), l1)[0]);
+                cv::minMaxLoc(g1, &m.gammaMin, &m.gammaMax, nullptr, nullptr, l1);
+                if (!flatSigma.empty() && m_ffFlat.frames > 0) {
+                    m.flatSigma = true;
+                    cv::Mat var = flatSigma.mul(flatSigma) / m_ffFlat.frames;
+                    if (darkUsed && !darkSigma.empty() && m_ffDark.frames > 0)
+                        var += darkSigma.mul(darkSigma) / m_ffDark.frames;
+                    std::vector<cv::Mat> vp;
+                    cv::split(var, vp);
+                    for (size_t c = 0; c < vp.size() && c < levels.size(); ++c)
+                        vp[c] *= levels[c] > 0.0 ? 1.0 / (levels[c] * levels[c]) : 0.0;
+                    cv::merge(vp, var);
+                    m.gammaNoise = std::sqrt(cv::mean(var.reshape(1), l1)[0]);
+                    m.gammaCorrected = std::sqrt(std::max(0.0, m.gammaRms * m.gammaRms - m.gammaNoise * m.gammaNoise));
+                    const cv::Mat f1 = flatSigma.reshape(1);
+                    m.flatVar = cv::mean(f1.mul(f1), l1)[0];
+                    if (darkUsed && !darkSigma.empty()) {
+                        const cv::Mat d1 = darkSigma.reshape(1);
+                        m.darkVar = cv::mean(d1.mul(d1), l1)[0];
+                    }
+                    if (m.signalMean > 0.0 && m.flatVar > m.darkVar) {
+                        m.ptc = true;
+                        m.convGain = (m.flatVar - m.darkVar) / m.signalMean;
+                    }
+                }
+            }
+        }
+        m_sensorMetrics[i] = m;
+    }
+}
+
+bool MainWindow::registeredPair(cv::Mat& a, cv::Mat& b, cv::Mat& valid, bool& psfMatched, bool& diffView) const
+{
+    psfMatched = false;
+    diffView = false;
+    if (m_isDiffMode && !m_lastDiffA.empty() && m_lastDiffA.type() == CV_8UC1 && sameShape(m_lastDiffA, m_lastDiffB)) {
+        a = m_lastDiffA;
+        b = m_lastDiffB;
+        valid = m_lastDiffValid;
+        psfMatched = m_diffStats.psfChannel != 0;
+        diffView = true;
+        return true;
+    }
+    if (m_frame1.empty() || m_frame2.empty()) return false;
+    cv::Mat f1 = m_frame1, f2 = m_frame2, v1, v2;
+    auto warp = [](cv::Mat& img, cv::Mat& v, const cv::Mat& H, const cv::Size& size) {
+        cv::Mat out, mask = v.empty() ? cv::Mat(img.size(), CV_8U, cv::Scalar(255)) : v, warped;
+        cv::warpPerspective(img, out, H, size, cv::INTER_LINEAR);
+        cv::warpPerspective(mask, warped, H, size, cv::INTER_LINEAR);
+        cv::compare(warped, 255.0, v, cv::CMP_EQ);
+        img = out;
+    };
+    if (!m_manualAdj1.isIdentity()) warp(f1, v1, buildManualHomography(m_manualAdj1, f1.size()), f1.size());
+    if (!m_manualAdj2.isIdentity()) warp(f2, v2, buildManualHomography(m_manualAdj2, f2.size()), f2.size());
+    if (m_isAligned && !m_eccWarpMatrix.empty() && m_chkAlign && m_chkAlign->isChecked()
+        && m_alignCalibSize == f1.size())
+        warp(f2, v2, m_eccWarpMatrix, f1.size());
+    if (f2.size() != f1.size()) {
+        cv::resize(f2, f2, f1.size());
+        if (!v2.empty()) cv::resize(v2, v2, f1.size(), 0, 0, cv::INTER_NEAREST);
+    }
+    if (f1.channels() == 3) cv::cvtColor(f1, a, cv::COLOR_BGR2GRAY);
+    else a = f1;
+    if (f2.channels() == 3) cv::cvtColor(f2, b, cv::COLOR_BGR2GRAY);
+    else b = f2;
+    if (!v1.empty() && !v2.empty()) cv::bitwise_and(v1, v2, valid);
+    else valid = !v1.empty() ? v1 : v2;
+    return a.type() == CV_8UC1 && b.type() == CV_8UC1;
+}
+
+void MainWindow::computeBudget()
+{
+    ErrorBudget e;
+    e.k = m_channelK;
+    e.frames = std::max(1, m_bufferSize);
+    e.flatApplied = flatFieldSignature() != "off";
+    if (m_kCal.source == "calibrated" && m_kCal.frames > 1) {
+        e.dkCalKnown = true;
+        e.dkCal = m_kCal.sigma / std::sqrt(double(m_kCal.frames));
+    }
+    cv::Mat a, b, valid;
+    if (registeredPair(a, b, valid, e.psfMatched, e.diffView))
+        e.fit = fitResidual(a, b, valid, m_channelK, m_clipLevel);
+    if (!e.fit.valid) {
+        m_budget = e;
+        return;
+    }
+    e.valid = true;
+    const ResidualFit& f = e.fit;
+    const double k = e.k;
+    e.sum = f.mean1 + f.mean2;
+
+    const SensorMetrics& s1 = m_sensorMetrics[0];
+    const SensorMetrics& s2 = m_sensorMetrics[1];
+    auto gammaOf = [&](const SensorMetrics& s, double& g) {
+        if (e.flatApplied) {
+            g = s.gammaNoise;
+            return s.flatSigma;
+        }
+        g = s.gammaRms;
+        return s.flat;
+    };
+    e.prnuKnown = gammaOf(s1, e.gamma[0]) & gammaOf(s2, e.gamma[1]);
+    if (e.prnuKnown)
+        e.rmsPrnu = std::sqrt(e.gamma[0] * e.gamma[0] * f.meanSq1 + k * k * e.gamma[1] * e.gamma[1] * f.meanSq2);
+
+    if (s1.ptc && s2.ptc) {
+        e.noiseKnown = true;
+        e.readKnown = s1.darkVar > 0.0 && s2.darkVar > 0.0;
+        const double var = s1.convGain * f.mean1 + k * k * s2.convGain * f.mean2 + s1.darkVar + k * k * s2.darkVar;
+        e.rmsNoiseFrame = std::sqrt(std::max(0.0, var));
+        e.rmsQuant = e.frames > 1 ? std::sqrt((1.0 + k * k) / 12.0) : 0.0;
+        e.rmsNoise = std::sqrt(std::max(0.0, var) / (2.0 * e.frames - 1.0) + e.rmsQuant * e.rmsQuant);
+        e.electrons = true;
+        e.sumElectrons = f.mean1 / s1.convGain + f.mean2 / s2.convGain;
+    }
+
+    const std::array<double, 5> terms = {f.rmsRadiometric, f.rmsGeometric, f.rmsDefocus,
+                                         e.prnuKnown ? e.rmsPrnu : 0.0, e.noiseKnown ? e.rmsNoise : 0.0};
+    double sum2 = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        sum2 += terms[i] * terms[i];
+        if (e.dominant < 0 || terms[i] > terms[e.dominant]) e.dominant = i;
+    }
+    e.total = std::sqrt(sum2);
+    e.stochastic = std::sqrt(terms[3] * terms[3] + terms[4] * terms[4]);
+    m_budget = e;
+}
+
+static const char* const kTermNames[5] = {"radiometric δk·B", "geometric ∇B·δr", "defocus ½Δσ²∇²B",
+                                          "non-uniformity 0.7γB", "noise n₁ − k n₂"};
+
+std::vector<MetricRow> MainWindow::collectMetrics() const
+{
+    std::vector<MetricRow> rows;
+    QString group;
+    auto add = [&](const QString& name, const QString& v1, const QString& v2 = QString(),
+                   const QString& unit = QString()) {
+        rows.push_back({group, name, v1, v2, unit});
+    };
+    auto num = [](double v, int prec) { return QString::number(v, 'f', prec); };
+    const QString none = QStringLiteral("—");
+    const QString fmt = "dd.MM.yyyy HH:mm:ss";
+    const SensorMetrics& a = m_sensorMetrics[0];
+    const SensorMetrics& b = m_sensorMetrics[1];
+    const ErrorBudget& e = m_budget;
+    const ResidualFit& f = e.fit;
+
+    group = "Error budget, eq. (8) and (22)";
+    if (e.valid) {
+        add("Frame pair", e.diffView ? (e.psfMatched ? "Diff view: registered, PSF-matched" : "Diff view: registered")
+                                     : "registered pair, no PSF matching (Diff view off)");
+        add("Pixels in the fit", QString::number(f.pixels));
+        add("B = ⟨Ĩ₁ + Ĩ₂⟩", num(e.sum, 2), QString(), "DN");
+        add("B in photoelectrons", e.electrons ? num(e.sumElectrons, 0) : none, QString(), "e⁻");
+        add("δk (fit)", num(f.dk, 5), QString(), QString());
+        add("δk / k", num(f.dk / e.k * 100.0, 3), QString(), "%");
+        add("δk of the calibration, σₖ/√n", e.dkCalKnown ? num(e.dkCal, 5) : none);
+        add("δr = (δx, δy) (fit)", num(f.drx, 3) + ", " + num(f.dry, 3), QString(), "px");
+        add("|δr|", num(std::hypot(f.drx, f.dry), 3), QString(), "px");
+        add("rms |∇B|", num(f.rmsGradient, 3), QString(), "DN/px");
+        add("Δσ² = σ₁² − σ₂² (fit)", num(f.dSigma2, 3), QString(), "px²");
+        add("rms ∇²B", num(f.rmsLaplacian, 3), QString(), "DN/px²");
+        add(QString("γ used (%1)").arg(e.flatApplied ? "flat field applied: residual ε" : "no flat-field correction"),
+            e.prnuKnown ? num(e.gamma[0] * 100.0, 3) : none, e.prnuKnown ? num(e.gamma[1] * 100.0, 3) : none, "%");
+        add("Noise per frame √(g₁Ĩ₁ + k²g₂Ĩ₂ + σ²_D₁ + k²σ²_D₂)", e.noiseKnown ? num(e.rmsNoiseFrame, 3) : none, QString(),
+            "DN");
+        add("N frames averaged", QString::number(e.frames));
+        const std::array<double, 5> terms = {f.rmsRadiometric, f.rmsGeometric, f.rmsDefocus, e.rmsPrnu, e.rmsNoise};
+        const std::array<bool, 5> known = {true, true, true, e.prnuKnown, e.noiseKnown};
+        for (int i = 0; i < 5; ++i)
+            add(QString("Term: %1").arg(kTermNames[i]), known[i] ? num(terms[i], 3) : none,
+                known[i] && e.total > 0.0 ? num(100.0 * terms[i] * terms[i] / (e.total * e.total), 1) + " % of σ²" : QString(),
+                "DN rms");
+        add("σ_res, eq. (22)", num(e.total, 3), QString(), "DN");
+        add("Largest term", e.dominant >= 0 ? kTermNames[e.dominant] : none);
+        add("Measured rms of D", num(f.rmsTotal, 3), QString(), "DN");
+        add("Measured rms of D after the fitted terms", num(f.rmsResidual, 3), QString(), "DN");
+        add("Predicted √(PRNU² + noise²)", e.prnuKnown && e.noiseKnown ? num(e.stochastic, 3) : none, QString(), "DN");
+        add("Dark offset d₁ − k d₂ (fit)", num(f.offset, 3), QString(), "DN");
+        add("Detection limit η p I_L cos 2ψ, SNR = 1 / 3", num(e.total, 2) + " / " + num(3.0 * e.total, 2), QString(),
+            "DN");
+        if (!e.prnuKnown) add("Missing for the full budget", "γ: take a flat frame (and a dark frame first)");
+        else if (!e.noiseKnown) add("Missing for the full budget", "noise: take the flat frame again (σ_ij not recorded)");
+    } else {
+        add("Frame pair", "none: open the cameras");
+    }
+
+    group = "PRNU γ";
+    if (m_ffFlat.valid()) {
+        add("Mean signal S̄ = Σ S_ij / N", a.flat ? num(a.signalMean, 2) : none, b.flat ? num(b.signalMean, 2) : none, "DN");
+        add("γ = √(Σ γ_ij² / N),  S_ij = S̄ (1 + γ_ij)", a.flat ? num(a.gammaRms * 100.0, 3) : none,
+            b.flat ? num(b.gammaRms * 100.0, 3) : none, "%");
+        add("ε: noise of the averaged frames in γ", a.flatSigma ? num(a.gammaNoise * 100.0, 3) : none,
+            b.flatSigma ? num(b.gammaNoise * 100.0, 3) : none, "%");
+        add("√(γ² − ε²)", a.flatSigma ? num(a.gammaCorrected * 100.0, 3) : none,
+            b.flatSigma ? num(b.gammaCorrected * 100.0, 3) : none, "%");
+        add("γ_ij min / max", a.flat ? num(a.gammaMin * 100.0, 2) + " / " + num(a.gammaMax * 100.0, 2) : none,
+            b.flat ? num(b.gammaMin * 100.0, 2) + " / " + num(b.gammaMax * 100.0, 2) : none, "%");
+        add("Pixels N used", a.flat ? QString::number(a.pixels) : none, b.flat ? QString::number(b.pixels) : none);
+        add("Pixels left out (dark or clipped)", a.flat ? QString::number(a.excluded) : none,
+            b.flat ? QString::number(b.excluded) : none);
+        add("Dark subtracted, S_ij = F_ij − D_ij", a.darkSubtracted ? "yes" : "no", b.darkSubtracted ? "yes" : "no");
+        add("Flat frame taken", m_ffFlat.when.toString(fmt));
+        add("Frames averaged", QString::number(m_ffFlat.frames));
+        add("Exposure", m_ffFlat.exposure);
+        add("Pixels when taken", m_ffFlat.pixels);
+        const FlatFieldStats& s = m_ffStats;
+        add("Correction gain m/(F − D) min / max", num(s.gainMin[0], 4) + " / " + num(s.gainMax[0], 4),
+            num(s.gainMin[1], 4) + " / " + num(s.gainMax[1], 4));
+        add("Dead pixels", QString::number(s.dead[0]), QString::number(s.dead[1]));
+        add("Clipped", num(s.clipped[0] * 100.0, 3), num(s.clipped[1] * 100.0, 3), "%");
+        add("Rejected (not an even target)", s.rejected[0] ? "yes" : "no", s.rejected[1] ? "yes" : "no");
+        add("Correction", flatFieldSignature());
+    } else {
+        add("γ", "not measured: no flat frame");
+        add("How", "Dark frame with both lenses capped, then Flat frame of a uniform unpolarized target at 50–80 % "
+                   "of full scale (buttons above, or Capture → Flat field)");
+    }
+
+    group = "Photon transfer";
+    add("Var[S] = g·S̄ + σ²_D  ⇒  g = (⟨σ²_F⟩ − ⟨σ²_D⟩) / S̄", a.ptc ? num(a.convGain, 5) : none,
+        b.ptc ? num(b.convGain, 5) : none, "DN/e⁻");
+    add("1 / g", a.ptc ? num(1.0 / a.convGain, 2) : none, b.ptc ? num(1.0 / b.convGain, 2) : none, "e⁻/DN");
+    add("Full scale 255 / g", a.ptc ? num(255.0 / a.convGain, 0) : none, b.ptc ? num(255.0 / b.convGain, 0) : none, "e⁻");
+    add("⟨σ²_F⟩ of the flat frames", a.flatSigma ? num(a.flatVar, 4) : none, b.flatSigma ? num(b.flatVar, 4) : none, "DN²");
+    add("⟨σ²_D⟩ of the dark frames", a.darkVar > 0.0 ? num(a.darkVar, 4) : none, b.darkVar > 0.0 ? num(b.darkVar, 4) : none,
+        "DN²");
+    if (m_colorMode != ColorMode::MONO_RAW) add("Validity", "Color: the ISP tone curve is not linear, g is approximate");
+    else if (m_lumaRadius > 0) add("Validity", "luma pixels average photosites: g is effective, not per photosite");
+
+    group = "Dark frame";
+    if (m_ffDark.valid()) {
+        add("Mean dark level D̄", num(a.darkMean, 3), num(b.darkMean, 3), "DN");
+        add("DSNU: spatial σ of D_ij", num(a.darkSpatial, 3), num(b.darkSpatial, 3), "DN");
+        add("Temporal dark noise: RMS of σ_ij", a.darkSigma ? num(a.darkNoiseRms, 3) : none,
+            b.darkSigma ? num(b.darkNoiseRms, 3) : none, "DN");
+        add("Temporal dark noise: median of σ_ij", a.darkSigma ? num(a.darkNoiseMedian, 3) : none,
+            b.darkSigma ? num(b.darkNoiseMedian, 3) : none, "DN");
+        add("In the difference: σ_D √(1 + k²)", a.darkSigma && b.darkSigma
+                ? num(std::sqrt(a.darkNoiseRms * a.darkNoiseRms + m_channelK * m_channelK * b.darkNoiseRms * b.darkNoiseRms), 3)
+                : none, QString(), "DN");
+        if (!a.darkSigma || !b.darkSigma) add("σ_ij map", "not recorded: take the dark frame again");
+        add("Taken", m_ffDark.when.toString(fmt));
+        add("Frames averaged", QString::number(m_ffDark.frames));
+        add("Exposure", m_ffDark.exposure);
+        add("Used by the correction", darkFrameUsable() ? "yes" : "no (lit or mismatched)");
+    } else {
+        add("Dark frame", "none");
+    }
+
+    group = "Channel balance k";
+    const KCalibration& c = m_kCal;
+    add("k", num(m_channelK, 5));
+    add("Source", c.source.isEmpty() ? none : c.source);
+    if (c.source == "calibrated") {
+        add("Calibrated", c.when.toString(fmt));
+        add("Frames n", QString::number(c.frames));
+        add("Pixels per frame", QString::number(c.pixels));
+        add("σₖ over the frames", num(c.sigma, 5));
+        add("δk = σₖ / √n", e.dkCalKnown ? num(e.dkCal, 5) : none);
+        add("Pixel spread of Ĩ₁/Ĩ₂", num(c.spread * 100.0, 2), QString(), "± %");
+        add("Exposure at calibration", c.exposure);
+        add("Flat field at calibration", c.flatField.isEmpty() ? "off" : c.flatField);
+    }
+
+    group = "Difference D = Ĩ₁ − k Ĩ₂";
+    const DiffStats& d = m_diffStats;
+    const bool diffLive = m_isDiffMode && m_camerasOpen && d.valid;
+    add("Sharpness Fᵢ = Var[∇²Ĩᵢ]", m_camerasOpen ? num(m_lastFocus1, 1) : none,
+        m_camerasOpen ? num(m_lastFocus2, 1) : none);
+    add("F₁ / (k² F₂)", diffLive && d.sharpRatio > 0.0 ? num(d.sharpRatio, 3) : none);
+    add("PSF matching σ_c", !diffLive ? none : d.psfChannel ? QString("CAM%1 blurred, %2 px").arg(d.psfChannel)
+                                                                 .arg(d.psfSigma, 0, 'f', 2)
+                                                           : QString("not needed"));
+    add("Noise floor T", QString::number(m_noiseFloor), QString(), "DN");
+    add("Clip level", QString::number(m_clipLevel), QString(), "DN");
+    add("Max |D|", diffLive ? num(d.maxValue, 1) : none, QString(), "DN");
+    add("Clipped in both channels (D = 0)", diffLive ? num(d.clippedBoth * 100.0, 3) : none, QString(), "%");
+    add("Clipped in one channel", diffLive ? num(d.clippedOne * 100.0, 3) : none, QString(), "%");
+    add("No overlap", diffLive ? num(d.noData * 100.0, 3) : none, QString(), "%");
+
+    group = "Registration W";
+    add("Aligned", m_isAligned ? "yes" : "no");
+    add("Model", m_alignModelInfo.isEmpty() ? none : m_alignModelInfo);
+    add("ECC correlation ρ", m_alignRho > 0.0 ? num(m_alignRho, 4) : none);
+    add("Calibrated at", m_alignCalibSize.width > 0
+                             ? QString("%1 × %2").arg(m_alignCalibSize.width).arg(m_alignCalibSize.height) : none,
+        QString(), "px");
+    const ManualAdjust& m1 = m_manualAdj1;
+    const ManualAdjust& m2 = m_manualAdj2;
+    add("Manual shift tx / ty", num(m1.tx, 2) + " / " + num(m1.ty, 2), num(m2.tx, 2) + " / " + num(m2.ty, 2), "px");
+    add("Manual scale", num(m1.scale, 4), num(m2.scale, 4), "×");
+    add("Manual rotation rx / ry / rz", num(m1.rx, 2) + " / " + num(m1.ry, 2) + " / " + num(m1.rz, 2),
+        num(m2.rx, 2) + " / " + num(m2.ry, 2) + " / " + num(m2.rz, 2), "°");
+
+    group = "Accumulation and filtering";
+    const int N = std::max(1, m_bufferSize);
+    add("N, α = 1/N", QString("%1, %2").arg(N).arg(1.0 / N, 0, 'f', 4));
+    add("Noise reduction √(2N − 1)", num(std::sqrt(2.0 * N - 1.0), 3), QString(), "×");
+    add("Motion threshold", num(m_motionThreshold, 3));
+    add("Bilateral filter", m_chkBilateral && m_chkBilateral->isChecked()
+                                ? QString("on, strength %1").arg(m_bilateralStrength) : QString("off"));
+
+    group = "Exposure";
+    const bool manual = m_manualExposure && m_libcameraSession;
+    add("Mode", manual ? "manual" : m_manualExposure ? "manual (not applied: camera-controlled)" : "auto");
+    const int gain2 = m_perCameraExposure ? m_gain2Q8 : m_gainQ8;
+    const int shutter2 = m_perCameraExposure ? m_shutter2Us : m_shutterUs;
+    add("Analogue gain", manual ? num(m_gainQ8 / 256.0, 2) : none, manual ? num(gain2 / 256.0, 2) : none, "×");
+    add("Shutter", manual ? QString::number(m_shutterUs) : none, manual ? QString::number(shutter2) : none, "µs");
+
+    group = "Pixels";
+    auto frameSize = [&](const cv::Mat& fr) {
+        return fr.empty() ? none : QString("%1 × %2 × %3").arg(fr.cols).arg(fr.rows).arg(fr.channels());
+    };
+    add("Frame (width × height × channels)", frameSize(m_frame1), frameSize(m_frame2), "px");
+    add("Colour mode", m_colorMode == ColorMode::MONO_RAW ? "Mono RAW" : "Color");
+    add("Pixels", pixelsTag());
+    if (m_colorMode == ColorMode::MONO_RAW) {
+        add("Filter balance", bayerBalanceSignature());
+        const auto gains = appliedBayerGains();
+        auto gainText = [](const CameraWorker::BayerGains& g) {
+            QStringList l;
+            for (float v : g) l << QString::number(v, 'f', 4);
+            return l.join("  ");
+        };
+        add("Filter gains (row%2, col%2: 00 01 10 11)", gainText(gains[0]), gainText(gains[1]));
+    }
+    return rows;
+}
+
+QString MainWindow::metricsText() const
+{
+    QStringList lines;
+    lines << "Group\tParameter\tCAM1\tCAM2\tUnit";
+    for (const MetricRow& r : collectMetrics())
+        lines << QStringList{r.group, r.name, r.cam1, r.cam2, r.unit}.join('\t');
+    return lines.join('\n');
+}
+
+static constexpr int kTheoryPages = 11;
+
+QString MainWindow::theoryTitle(int page) const
+{
+    static const char* const titles[kTheoryPages] = {
+        "Signal path", "Error budget (8), (22)", "Radiometric term δk·B", "Geometric term ∇B·δr",
+        "Defocus term ½Δσ²∇²B", "Pixel response non-uniformity γ", "Dark noise", "Photon transfer and shot noise",
+        "Temporal accumulation", "Quantization and saturation", "Detection"};
+    return titles[std::clamp(page, 0, kTheoryPages - 1)];
+}
+
+QString MainWindow::theoryHtml(int page) const
+{
+    const SensorMetrics& a = m_sensorMetrics[0];
+    const SensorMetrics& b = m_sensorMetrics[1];
+    const ErrorBudget& e = m_budget;
+    const ResidualFit& f = e.fit;
+    const double k = m_channelK;
+    const int N = std::max(1, m_bufferSize);
+    auto eq = [](const QString& s) {
+        return QString("<p align='center' style='font-family:\"IBM Plex Math\",\"Cambria Math\",\"STIX Two Math\","
+                       "\"DejaVu Serif\",serif; font-size:17px; margin:10px 0;'>%1</p>").arg(s);
+    };
+    auto para = [](const QString& s) { return QString("<p style='margin:6px 0; line-height:135%;'>%1</p>").arg(s); };
+    auto num = [](double v, int prec) { return QString::number(v, 'f', prec); };
+    auto val = [&](const QString& s) { return QString("<b style='color:%1'>%2</b>").arg(T::text, s); };
+    auto pair = [&](bool ok1, double v1, bool ok2, double v2, int prec, const QString& unit) {
+        auto one = [&](bool ok, double v) { return ok ? QString::number(v, 'f', prec) : QString("—"); };
+        return QString("<b style='color:%1'>%2</b> / <b style='color:%3'>%4</b> %5")
+            .arg(T::cam1, one(ok1, v1), T::cam2, one(ok2, v2), unit);
+    };
+    auto now = [&](const QString& s) {
+        return QString("<p style='margin:12px 0 2px 0; color:%1; line-height:135%;'>"
+                       "<span style='color:%2; font-size:12px; letter-spacing:1px;'>NOW</span> &nbsp; %3</p>")
+            .arg(T::textDim, T::textFaint, s);
+    };
+    const QString camKey = QString("<span style='color:%1'>CAM1</span> / <span style='color:%2'>CAM2</span>")
+                               .arg(T::cam1, T::cam2);
+    QString h = QString("<div style='color:%1; font-family:\"IBM Plex Sans\",\"Segoe UI\","
+                        "\"DejaVu Sans\",sans-serif; font-size:14px;'>").arg(T::text);
+
+    switch (page) {
+    case 1: {
+        h += para("The frames are modelled as");
+        h += eq("Ĩ<sub>1</sub> = g<sub>1</sub>(h<sub>1</sub> ∗ I<sub>1</sub>) + d<sub>1</sub> + n<sub>1</sub>, &nbsp;&nbsp; "
+                "Ĩ<sub>2</sub> = g<sub>2</sub>(h<sub>2</sub> ∗ I<sub>2</sub>) ∘ W + d<sub>2</sub> + n<sub>2</sub>, &nbsp;&nbsp; "
+                "D = Ĩ<sub>1</sub> − k Ĩ<sub>2</sub>");
+        h += para("For an unpolarized area D should vanish. Expanded in the small channel mismatches,");
+        h += eq("δ ≈ δk B + ∇B·δ<b>r</b> + ½ Δσ<sup>2</sup> ∇<sup>2</sup>B + 0.7 γ B + (n<sub>1</sub> − k n<sub>2</sub>)");
+        h += eq("σ<sup>2</sup><sub>res</sub> = (δk B)<sup>2</sup> + (∇B·δ<b>r</b>)<sup>2</sup> + ¼(Δσ<sup>2</sup>∇<sup>2</sup>B)<sup>2</sup>"
+                " + (0.7 γ B)<sup>2</sup> + B/(2N − 1)");
+        h += para("The first four terms repeat from frame to frame; only the last one averages down. "
+                  "The program measures the three mismatch terms directly on the live pair by least squares over every "
+                  "unclipped pixel,");
+        h += eq("D = c<sub>0</sub> + δk·Ĩ<sub>2</sub> − δ<b>r</b>·∇B + ½Δσ<sup>2</sup>·∇<sup>2</sup>B + e, &nbsp;&nbsp; "
+                "B = (Ĩ<sub>1</sub> + k Ĩ<sub>2</sub>)/2 for the derivatives,");
+        h += para("after low-passing both frames with the same Gaussian (σ = 1 px). A convolution commutes with every term, "
+                  "so the coefficients do not change, while pixel noise no longer biases them (noise inside a regressor "
+                  "shrinks its coefficient). The non-uniformity term uses γ from the flat frame, the noise term the photon "
+                  "transfer gain g and N. Where the scene is polarized the fit takes the polarization for a mismatch, "
+                  "exactly as the calibration of k would.");
+        QString table = QString("<table width='100%' cellspacing='0' cellpadding='3' style='margin-top:6px;'>"
+                                "<tr style='color:%1'><td>term</td><td>measured from</td><td align='right'>rms, DN</td>"
+                                "<td width='34%'>share of σ²<sub>res</sub></td></tr>").arg(T::textFaint);
+        const std::array<double, 5> terms = {f.rmsRadiometric, f.rmsGeometric, f.rmsDefocus, e.rmsPrnu, e.rmsNoise};
+        const std::array<bool, 5> known = {e.valid, e.valid, e.valid, e.valid && e.prnuKnown, e.valid && e.noiseKnown};
+        static const char* const how[5] = {"fit: coefficient of Ĩ<sub>2</sub>", "fit: coefficients of ∂<sub>x</sub>B, ∂<sub>y</sub>B",
+                                           "fit: coefficient of ∇<sup>2</sup>B", "flat frame: γ<sub>1</sub>, γ<sub>2</sub>",
+                                           "photon transfer g, dark σ, N"};
+        for (int i = 0; i < 5; ++i) {
+            const double share = known[i] && e.total > 0.0 ? terms[i] * terms[i] / (e.total * e.total) : 0.0;
+            const int pct = int(std::round(share * 100.0));
+            table += QString("<tr><td>%1</td><td style='color:%2'>%3</td><td align='right'>%4</td><td>"
+                             "<table width='100%' cellspacing='0' cellpadding='0'><tr>"
+                             "<td width='%5%' bgcolor='%6' style='font-size:9px;'>&nbsp;</td>"
+                             "<td width='%7%' style='font-size:9px; color:%2;'>&nbsp;%8</td></tr></table></td></tr>")
+                         .arg(kTermNames[i], T::textFaint, how[i], known[i] ? val(num(terms[i], 3)) : QString("—"))
+                         .arg(std::max(1, pct)).arg(i == e.dominant ? T::accent : T::bgHover)
+                         .arg(std::max(1, 100 - pct)).arg(known[i] ? QString("%1 %").arg(pct) : QString());
+        }
+        table += "</table>";
+        h += table;
+        if (e.valid) {
+            h += now(QString("σ<sub>res</sub> %1 DN &nbsp;·&nbsp; measured rms of D %2 DN &nbsp;·&nbsp; left after the fit %3 DN"
+                             " vs predicted √(PRNU² + noise²) %4 DN &nbsp;·&nbsp; offset c<sub>0</sub> = d<sub>1</sub> − k d<sub>2</sub> %5 DN")
+                         .arg(val(num(e.total, 3)), val(num(f.rmsTotal, 3)), val(num(f.rmsResidual, 3)),
+                              e.prnuKnown && e.noiseKnown ? val(num(e.stochastic, 3)) : QString("—"), val(num(f.offset, 2))));
+            if (!e.prnuKnown) h += para(QString("<span style='color:%1'>γ is not measured: take a dark and a flat frame "
+                                                "(buttons above). Without it the budget lacks the non-uniformity term.</span>")
+                                            .arg(T::warn));
+        } else {
+            h += now("no frame pair: open the cameras.");
+        }
+        break;
+    }
+    case 2:
+        h += para("The channels differ in the cube's transmission, quantum efficiency, gain and dark level. All of it is "
+                  "one scale factor k, measured on an evenly lit unpolarized target as the median over well-exposed pixels "
+                  "of Ĩ<sub>1</sub>/Ĩ<sub>2</sub>, then the median over n frames. The extinction of the cube only scales the "
+                  "useful signal by η; the background cancels once k is right.");
+        h += eq("δ<sub>rad</sub> = δk · Ĩ<sub>2</sub> ≈ δk · B/2, &nbsp;&nbsp; |δk| ≲ η p I<sub>L</sub> / B");
+        h += para("The residual grows with the background, so in daylight k must be the more precise. The calibration "
+                  "uncertainty is σ<sub>k</sub>/√n. On a live unpolarized scene the fit gives the actual δk: a value well "
+                  "above the calibration uncertainty means k has drifted (exposure, temperature, flat field) — recalibrate.");
+        h += now(QString("k %1 &nbsp;·&nbsp; δk calibration %2 &nbsp;·&nbsp; δk live %3 (%4 %) &nbsp;·&nbsp; term %5 DN")
+                     .arg(val(num(k, 5)), e.dkCalKnown ? val(num(e.dkCal, 5)) : QString("—"),
+                          e.valid ? val(num(f.dk, 5)) : QString("—"), e.valid ? num(f.dk / k * 100.0, 3) : QString("—"),
+                          e.valid ? val(num(f.rmsRadiometric, 3)) : QString("—")));
+        break;
+    case 3:
+        h += para("CAM2 is mapped onto CAM1 by a homography W, found once from matched features (SIFT or ORB, RANSAC) and "
+                  "refined by ECC. A remaining registration error δ<b>r</b> leaves a residual proportional to the brightness "
+                  "gradient, i.e. at the edges of objects:");
+        h += eq("δ<sub>geo</sub> = ∇B · δ<b>r</b>, &nbsp;&nbsp; |∇B| ≈ ΔB/2 for a step over two pixels");
+        h += para("For δr = 0.1…0.5 px the residual is 5…25 % of the edge contrast: the method needs sub-pixel registration. "
+                  "The fit measures δ<b>r</b> as the part of D that follows ∂<sub>x</sub>B and ∂<sub>y</sub>B.");
+        h += now(QString("aligned %1 &nbsp;·&nbsp; ρ %2 &nbsp;·&nbsp; δ<b>r</b> = (%3, %4) px, |δr| %5 px &nbsp;·&nbsp; rms |∇B| %6 DN/px"
+                         " &nbsp;·&nbsp; term %7 DN")
+                     .arg(m_isAligned ? "yes" : "no", m_alignRho > 0.0 ? num(m_alignRho, 4) : QString("—"),
+                          e.valid ? val(num(f.drx, 3)) : QString("—"), e.valid ? val(num(f.dry, 3)) : QString("—"),
+                          e.valid ? val(num(std::hypot(f.drx, f.dry), 3)) : QString("—"),
+                          e.valid ? num(f.rmsGradient, 3) : QString("—"), e.valid ? val(num(f.rmsGeometric, 3)) : QString("—")));
+        break;
+    case 4:
+        h += para("With Gaussian PSFs σ<sub>1</sub>, σ<sub>2</sub> and ∂G/∂(σ²/2) = ∇²G, the difference of two similar blurs "
+                  "is a Laplacian of Gaussian:");
+        h += eq("δ<sub>df</sub> ≈ ½ Δσ<sup>2</sup> ∇<sup>2</sup>B, &nbsp;&nbsp; Δσ<sup>2</sup> = σ<sub>1</sub><sup>2</sup> − σ<sub>2</sub><sup>2</sup>");
+        h += para("A longitudinal offset δz at f-number N<sub>f</sub> widens the blur circle by δz/(2N<sub>f</sub>); for 3.45 µm "
+                  "pixels and N<sub>f</sub> ≥ 2.8 one pixel of difference means δz ≲ 20 µm, which two independently mounted "
+                  "sensors do not hold. Sharpness is compared through");
+        h += eq("F<sub>i</sub> = Var[∇<sup>2</sup>Ĩ<sub>i</sub>], &nbsp;&nbsp; σ<sub>c</sub><sup>2</sup> = |σ<sub>1</sub><sup>2</sup> − σ<sub>2</sub><sup>2</sup>|");
+        h += para("F falls monotonically with σ, so F<sub>1</sub> = k²F<sub>2</sub> means σ<sub>1</sub> = σ<sub>2</sub>. The sharper "
+                  "channel is blurred by σ<sub>c</sub> estimated from F<sub>1</sub>/(k²F<sub>2</sub>). The fit then measures "
+                  "the Δσ² that is left after this matching, signed: positive means CAM1 is the blurrier one.");
+        h += now(QString("F %1 &nbsp;·&nbsp; F₁/(k²F₂) %2 &nbsp;·&nbsp; matching %3 &nbsp;·&nbsp; Δσ² left %4 px² &nbsp;·&nbsp; term %5 DN")
+                     .arg(pair(m_camerasOpen, m_lastFocus1, m_camerasOpen, m_lastFocus2, 1, ""),
+                          m_diffStats.valid && m_diffStats.sharpRatio > 0.0 ? val(num(m_diffStats.sharpRatio, 3)) : QString("—"),
+                          m_diffStats.psfChannel ? QString("CAM%1 blurred, σ<sub>c</sub> %2 px").arg(m_diffStats.psfChannel)
+                                                       .arg(m_diffStats.psfSigma, 0, 'f', 2)
+                                                 : QString("none"),
+                          e.valid ? val(num(f.dSigma2, 3)) : QString("—"), e.valid ? val(num(f.rmsDefocus, 3)) : QString("—")));
+        break;
+    case 5:
+        h += para("Every pixel has its own gain. From the flat frame F<sub>ij</sub> (a uniform unpolarized target, averaged over "
+                  "n frames) and the dark frame D<sub>ij</sub>:");
+        h += eq("S<sub>ij</sub> = F<sub>ij</sub> − D<sub>ij</sub>, &nbsp;&nbsp; S̄ = Σ S<sub>ij</sub> / N, &nbsp;&nbsp; "
+                "S<sub>ij</sub> = S̄ (1 + γ<sub>ij</sub>), &nbsp;&nbsp; γ = √( Σ γ<sub>ij</sub><sup>2</sup> / N )");
+        h += para("Pixels below a tenth of the mean or at the clip level are left out of N. γ holds everything that makes "
+                  "S<sub>ij</sub> differ from S̄: the vignetting of the lens and the cube and the pixel-to-pixel sensitivity. "
+                  "The patterns of the two sensors are independent, so the difference keeps");
+        h += eq("δ<sub>prnu</sub> ≈ γ √(1 + k<sup>2</sup>) B/2 ≈ 0.7 γ B");
+        h += para("of the same order as shot noise, but it does not average down. The flat-field correction "
+                  "C = (R − D)·m/(F − D) removes it; what is left is the noise of the averaged maps,");
+        h += eq("ε<sup>2</sup> = ⟨(σ<sup>2</sup><sub>F,ij</sub>/n<sub>F</sub> + σ<sup>2</sup><sub>D,ij</sub>/n<sub>D</sub>) / S̄<sup>2</sup>⟩");
+        h += para("which also inflates the measured γ: √(γ² − ε²) is the estimate without it. The per-pixel γ<sub>ij</sub> "
+                  "map is written by Export CSV.");
+        h += now(camKey + QString(" &nbsp; S̄ %1 &nbsp;·&nbsp; γ %2 &nbsp;·&nbsp; ε %3 &nbsp;·&nbsp; √(γ² − ε²) %4")
+                     .arg(pair(a.flat, a.signalMean, b.flat, b.signalMean, 1, "DN"),
+                          pair(a.flat, a.gammaRms * 100.0, b.flat, b.gammaRms * 100.0, 3, "%"),
+                          pair(a.flatSigma, a.gammaNoise * 100.0, b.flatSigma, b.gammaNoise * 100.0, 3, "%"),
+                          pair(a.flatSigma, a.gammaCorrected * 100.0, b.flatSigma, b.gammaCorrected * 100.0, 3, "%")));
+        if (!m_ffFlat.valid())
+            h += para(QString("<span style='color:%1'>No flat frame yet: cap both lenses and press Dark frame, then put a "
+                              "uniform unpolarized target (opal diffuser, matte white sheet, slightly defocused) in front of "
+                              "the lens at 50–80 % of full scale and press Flat frame.</span>").arg(T::warn));
+        break;
+    case 6:
+        h += para("Without light each pixel reads its dark level plus noise. Over n dark frames:");
+        h += eq("D<sub>ij</sub> = (1/n) Σ<sub>t</sub> D<sub>ij,t</sub>, &nbsp;&nbsp; "
+                "σ<sub>ij</sub> = √( Σ<sub>t</sub> (D<sub>ij,t</sub> − D<sub>ij</sub>)<sup>2</sup> / (n − 1) )");
+        h += para("The spatial spread of D<sub>ij</sub> is the dark signal non-uniformity (DSNU): additive and removed by "
+                  "subtracting the dark frame. σ<sub>ij</sub> is read noise and dark current noise; it is signal-independent "
+                  "and adds in the difference as");
+        h += eq("σ<sub>rd</sub> √(1 + k<sup>2</sup>)");
+        h += para("In daylight it is far below shot noise; it matters in the dark and at short exposures. The σ<sub>ij</sub> "
+                  "map is written by Export CSV.");
+        h += now(camKey + QString(" &nbsp; D̄ %1 &nbsp;·&nbsp; DSNU %2 &nbsp;·&nbsp; σ rms %3 &nbsp;·&nbsp; σ median %4")
+                     .arg(pair(a.dark, a.darkMean, b.dark, b.darkMean, 3, "DN"),
+                          pair(a.dark, a.darkSpatial, b.dark, b.darkSpatial, 3, "DN"),
+                          pair(a.darkSigma, a.darkNoiseRms, b.darkSigma, b.darkNoiseRms, 3, "DN"),
+                          pair(a.darkSigma, a.darkNoiseMedian, b.darkSigma, b.darkNoiseMedian, 3, "DN")));
+        break;
+    case 7:
+        h += para("Photons are Poisson distributed: the variance of the photoelectron count equals the count. In DN, with "
+                  "g DN per photoelectron, the temporal variance of a pixel at level S above dark is");
+        h += eq("Var[S] = g S + σ<sup>2</sup><sub>D</sub> &nbsp; ⇒ &nbsp; g = (⟨σ<sup>2</sup><sub>F</sub>⟩ − ⟨σ<sup>2</sup><sub>D</sub>⟩) / S̄");
+        h += para("from the per-pixel noise of the flat and the dark frames. The background in photoelectrons is "
+                  "B = Ĩ<sub>1</sub>/g<sub>1</sub> + Ĩ<sub>2</sub>/g<sub>2</sub>; the cube splits it equally, and the shot noise "
+                  "of the difference and the contrast gain over a single channel are");
+        h += eq("σ<sub>sh</sub> ≈ √B, &nbsp;&nbsp; G ∼ B/√B = √B");
+        h += para("In the difference of DN frames the noise per frame is √(g<sub>1</sub>Ĩ<sub>1</sub> + k²g<sub>2</sub>Ĩ<sub>2</sub> + "
+                  "σ²<sub>D1</sub> + k²σ²<sub>D2</sub>). With luma pixels the photosites are averaged and g is an effective value.");
+        h += now(camKey + QString(" &nbsp; g %1 &nbsp;·&nbsp; 1/g %2 &nbsp;·&nbsp; B %3 &nbsp;·&nbsp; √B %4")
+                     .arg(pair(a.ptc, a.convGain, b.ptc, b.convGain, 5, "DN/e⁻"),
+                          pair(a.ptc, a.ptc ? 1.0 / a.convGain : 0.0, b.ptc, b.ptc ? 1.0 / b.convGain : 0.0, 2, "e⁻/DN"),
+                          e.electrons ? val(num(e.sumElectrons, 0) + " e⁻") : QString("—"),
+                          e.electrons ? val(num(std::sqrt(std::max(0.0, e.sumElectrons)), 1)) : QString("—")));
+        break;
+    case 8:
+        h += para("The scene is stationary, so the frames are averaged by exponential smoothing:");
+        h += eq("y<sub>n</sub> = α x<sub>n</sub> + (1 − α) y<sub>n−1</sub>, &nbsp;&nbsp; α = 1/N, &nbsp;&nbsp; "
+                "H(z) = α / [1 − (1 − α) z<sup>−1</sup>]");
+        h += para("H(1) = 1: a stationary signal passes unchanged, while white noise is reduced to");
+        h += eq("σ<sub>y</sub><sup>2</sup> = σ<sup>2</sup> α/(2 − α) = σ<sup>2</sup>/(2N − 1)");
+        h += para("an SNR gain of √(2N − 1). Moving scenes leave a trail of about N frames, so motion resets the mean. "
+                  "Averaging touches only the random term: the mismatch terms and γ stay, and increasing N pays only until "
+                  "the noise falls below them. The mean is kept in 1/256 DN and returned in 8 bit, which adds q²/12 per "
+                  "channel that does not average down.");
+        h += now(QString("N %1 &nbsp;·&nbsp; gain √(2N − 1) = %2 &nbsp;·&nbsp; noise per frame %3 DN → after averaging %4 DN")
+                     .arg(val(QString::number(N)), val(num(std::sqrt(2.0 * N - 1.0), 2)),
+                          e.noiseKnown ? val(num(e.rmsNoiseFrame, 3)) : QString("—"),
+                          e.noiseKnown ? val(num(e.rmsNoise, 3)) : QString("—")));
+        break;
+    case 9:
+        h += para("The method subtracts two large, close numbers, so the bit depth matters. With quantization step q each "
+                  "sample carries q²/12, and the difference");
+        h += eq("σ<sub>q</sub><sup>2</sup> = (1 + k<sup>2</sup>) q<sup>2</sup>/12 ≈ q<sup>2</sup>/6");
+        h += para("The sensors digitize 10 bit; processing in 8 bit quadruples q (+12 dB of quantization noise). The background "
+                  "fills the well whether or not its mean is later subtracted: where both channels clip, D = 0 by "
+                  "construction and carries no information; where one clips, D is wrong. The exposure is set by the "
+                  "background.");
+        h += now(QString("clip level %1 DN &nbsp;·&nbsp; clipped in both %2 % &nbsp;·&nbsp; in one %3 % &nbsp;·&nbsp; σ<sub>q</sub> %4 DN")
+                     .arg(val(QString::number(m_clipLevel)),
+                          m_diffStats.valid ? val(num(m_diffStats.clippedBoth * 100.0, 2)) : QString("—"),
+                          m_diffStats.valid ? val(num(m_diffStats.clippedOne * 100.0, 2)) : QString("—"),
+                          val(num(std::sqrt((1.0 + k * k) / 12.0), 3))));
+        break;
+    case 10:
+        h += para("The useful signal in D is η p I<sub>L</sub> cos 2ψ, against the residual of (22):");
+        h += eq("SNR<sub>D</sub> = η p I<sub>L</sub> cos 2ψ / σ<sub>res</sub>, &nbsp;&nbsp; T(<b>r</b>) = ϰ √Σ(<b>r</b>), &nbsp;&nbsp; "
+                "Π = (Ĩ<sub>1</sub> − k Ĩ<sub>2</sub>)/(Ĩ<sub>1</sub> + k Ĩ<sub>2</sub>) = η S<sub>1</sub>/S<sub>0</sub>");
+        h += para("Shot noise grows as √B, so a threshold proportional to √Σ keeps the false-alarm rate the same over the frame; "
+                  "the program uses one noise floor T for the whole frame. Π does not depend on the illumination scale or "
+                  "on vignetting, but it needs the dark level subtracted from both frames. The response vanishes at ψ = 45° "
+                  "to the cube axes whatever the degree of polarization.");
+        h += now(QString("σ<sub>res</sub> %1 DN &nbsp;·&nbsp; detectable η p I<sub>L</sub> cos 2ψ at ϰ = 3: %2 DN &nbsp;·&nbsp; "
+                         "noise floor T %3 DN")
+                     .arg(e.valid ? val(num(e.total, 2)) : QString("—"), e.valid ? val(num(3.0 * e.total, 2)) : QString("—"),
+                          val(QString::number(m_noiseFloor))));
+        break;
+    default:
+        h += para("The light of the scene is split by the polarizing cube into two orthogonal linear components and "
+                  "recorded by two sensors. Each frame passes the steps above, top left to bottom; every box is one physical "
+                  "operation. A red outline marks where a metric of this page is measured, a grey title a step that is "
+                  "switched off.");
+        break;
+    }
+    h += "</div>";
+    return h;
+}
+
+void MainWindow::refreshTheory()
+{
+    if (!m_theoryStack || !m_theoryBox || !m_theoryBox->isVisible()) return;
+    const int page = m_theoryPage;
+    if (m_lblTheoryTitle) m_lblTheoryTitle->setText(theoryTitle(page));
+    if (m_lblTheoryPage) m_lblTheoryPage->setText(QString("%1 / %2").arg(page + 1).arg(kTheoryPages));
+    if (page == 0 && m_pipeline) {
+        const bool mono = m_colorMode == ColorMode::MONO_RAW;
+        const int N = std::max(1, m_bufferSize);
+        const bool flip = (m_chkFlipHor2 && m_chkFlipHor2->isChecked()) || (m_chkFlipVer2 && m_chkFlipVer2->isChecked());
+        m_pipeline->setStages({
+            {"Optics", "Scene", "S₀ = B + I_L,  S₁ = p I_L cos 2ψ", "unpolarized B, polarized source I_L", "", true},
+            {"Optics", "Polarizing cube", "I₁,₂ = ½ (S₀ ± S₁)", "a pair of crossed analyzers", "", true},
+            {"Optics", "Sensors", "Ĩᵢ = gᵢ(hᵢ ∗ Iᵢ) + dᵢ + nᵢ", exposureSignature(), "", true},
+            {"Each camera", "Capture", mono ? "Ĩ = 255 g_p (r − b)/(w − b)" : "ISP, 8-bit BGR → luma",
+             mono ? "Mono RAW, " + pixelsTag() : "Color", "", true},
+            {"Each camera", "Flat field", "C = (R − D) · m / (F − D)", "", "γ_ij, σ_ij, g measured here",
+             flatFieldSignature() != "off"},
+            {"Each camera", "Mirror CAM2", "x → −x", "the cube reflects one image", "", flip},
+            {"Each camera", "Temporal mean", "yₙ = α xₙ + (1 − α) yₙ₋₁", QString("α = 1/N, N = %1").arg(N), "", N > 1},
+            {"Each camera", "Bilateral filter", "weights ∝ exp(−Δr²/2σ²ₛ − ΔI²/2σ²ᵣ)", "edges kept", "",
+             m_chkBilateral && m_chkBilateral->isChecked()},
+            {"Each camera", "Sharpness", "Fᵢ = Var[∇²Ĩᵢ]", "", "F₁, F₂ → PSF matching", true},
+            {"Pair", "Registration", "Ĩ₂ ∘ W,  W a homography", m_isAligned ? m_alignModelInfo : "not calibrated",
+             "δr from the fit", m_isAligned && m_chkAlign && m_chkAlign->isChecked()},
+            {"Pair", "PSF matching", "σ²_c = |σ₁² − σ₂²|", "the sharper channel is blurred", "Δσ² from the fit",
+             m_diffStats.psfChannel != 0},
+            {"Pair", "Difference", "D = Ĩ₁ − k Ĩ₂,  Σ = Ĩ₁ + k Ĩ₂", QString("k = %1").arg(m_channelK, 0, 'f', 4),
+             "eq. (8) fit: δk, δr, Δσ²", true},
+            {"Pair", "Saturation, threshold", "both ≥ clip → 0,  |D| ≤ T → 0",
+             QString("clip %1 DN, T %2 DN").arg(m_clipLevel).arg(m_noiseFloor), "", true},
+            {"Pair", "Result", "|D|,  Π = D/Σ = η S₁/S₀", "", "", true},
+        });
+    }
+    if (page >= 0 && page < int(m_theoryLabels.size()) && m_theoryLabels[page]) {
+        const QString html = theoryHtml(page);
+        if (m_theoryLabels[page]->text() != html) m_theoryLabels[page]->setText(html);
+    }
+}
+
+void MainWindow::showTheoryPage(int page)
+{
+    m_theoryPage = (page % kTheoryPages + kTheoryPages) % kTheoryPages;
+    if (m_theoryStack) m_theoryStack->setCurrentIndex(m_theoryPage);
+    QSettings(settingsPath(), QSettings::IniFormat).setValue("metricsTheoryPage", m_theoryPage);
+    refreshTheory();
+}
+
+QWidget* MainWindow::buildMetricsTab()
+{
+    QWidget* page = new QWidget(this);
+    page->setObjectName("metricsPage");
+    page->setStyleSheet(QString("QWidget#metricsPage { background: %1; }").arg(T::bg1));
+    QVBoxLayout* root = new QVBoxLayout(page);
+    root->setContentsMargins(16, 12, 16, 12);
+    root->setSpacing(8);
+
+    QHBoxLayout* top = new QHBoxLayout();
+    top->setContentsMargins(0, 0, 0, 0);
+    top->setSpacing(8);
+    top->addWidget(makeSectionLabel("Metrics", this));
+    m_lblMetricsHead = new QLabel(this);
+    m_lblMetricsHead->setProperty("role", "mono");
+    m_lblMetricsHead->setTextFormat(Qt::RichText);
+    m_lblMetricsHead->setToolTip("γ = √(Σ γ_ij² / N) from the flat frame; σ_res from eq. (22) on the live pair.");
+    top->addWidget(m_lblMetricsHead, 1);
+
+    m_btnMetricsDark = new QPushButton("Dark frame", this);
+    m_btnMetricsDark->setToolTip("Average the frames with both lenses capped: dark level D_ij and dark noise σ_ij.\n"
+                                 "Same as Capture → Flat field → Dark frame. Click again to cancel.");
+    connect(m_btnMetricsDark, &QPushButton::clicked, this, [this]() { startFieldCapture(FieldDark); });
+    top->addWidget(m_btnMetricsDark);
+    m_btnMetricsFlat = new QPushButton("Flat frame", this);
+    m_btnMetricsFlat->setToolTip("Average the frames of a uniform unpolarized target at 50–80 % of full scale:\n"
+                                 "S_ij, γ_ij, γ and the photon transfer gain g. Click again to cancel.");
+    connect(m_btnMetricsFlat, &QPushButton::clicked, this, [this]() { startFieldCapture(FieldFlat); });
+    top->addWidget(m_btnMetricsFlat);
+
+    m_btnTheory = new QPushButton("Theory", this);
+    m_btnTheory->setCheckable(true);
+    m_btnTheory->setToolTip("Switch between the table of metrics and the theory: how every metric is defined and\n"
+                            "measured, and the signal path");
+    top->addWidget(m_btnTheory);
+
+    QPushButton* btnCopy = new QPushButton("Copy", this);
+    btnCopy->setToolTip("Copy the table as tab-separated text");
+    connect(btnCopy, &QPushButton::clicked, this, [this]() {
+        QApplication::clipboard()->setText(metricsText());
+        m_statusBar->showMessage("Metrics copied to the clipboard.", 3000);
+    });
+    top->addWidget(btnCopy);
+
+    QPushButton* btnExport = new QPushButton("Export CSV…", this);
+    btnExport->setToolTip("Write the table and the per-pixel maps (dark level D_ij, dark noise σ_ij, γ_ij)\n"
+                          "of both cameras as CSV files into a new folder");
+    connect(btnExport, &QPushButton::clicked, this, &MainWindow::exportMetrics);
+    top->addWidget(btnExport);
+    root->addLayout(top);
+
+    QFrame* theory = new QFrame(page);
+    theory->setProperty("role", "card");
+    m_theoryBox = theory;
+    QVBoxLayout* tLay = new QVBoxLayout(theory);
+    tLay->setContentsMargins(12, 8, 12, 10);
+    tLay->setSpacing(6);
+    QHBoxLayout* nav = new QHBoxLayout();
+    nav->setSpacing(8);
+    QPushButton* prev = new QPushButton("◀", theory);
+    QPushButton* next = new QPushButton("▶", theory);
+    for (QPushButton* bt : {prev, next}) {
+        bt->setFixedSize(44, 30);
+        bt->setCursor(Qt::PointingHandCursor);
+        bt->setStyleSheet(QString("QPushButton { font-size: 16px; padding: 0; color: %1; }").arg(T::text));
+    }
+    prev->setToolTip("Previous page");
+    next->setToolTip("Next page");
+    m_lblTheoryTitle = new QLabel(theory);
+    m_lblTheoryTitle->setStyleSheet(QString("QLabel { color: %1; font-family: 'IBM Plex Sans', "
+                                            "'Segoe UI', 'DejaVu Sans', sans-serif; font-size: 16px; font-weight: 600; }").arg(T::text));
+    m_lblTheoryPage = new QLabel(theory);
+    m_lblTheoryPage->setProperty("role", "mono");
+    nav->addWidget(prev);
+    nav->addWidget(m_lblTheoryTitle, 1, Qt::AlignCenter);
+    nav->addWidget(m_lblTheoryPage);
+    nav->addWidget(next);
+    tLay->addLayout(nav);
+
+    m_theoryStack = new QStackedWidget(theory);
+    m_theoryLabels.assign(kTheoryPages, nullptr);
+    auto makeArea = [this, theory](QWidget* content) {
+        QScrollArea* area = new QScrollArea(theory);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        area->setStyleSheet("QScrollArea { background: transparent; }");
+        content->setStyleSheet("background: transparent;");
+        area->setWidget(content);
+        m_theoryStack->addWidget(area);
+    };
+    auto makeLabel = [](QWidget* parent) {
+        QLabel* l = new QLabel(parent);
+        l->setTextFormat(Qt::RichText);
+        l->setWordWrap(true);
+        l->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        return l;
+    };
+    {
+        QWidget* content = new QWidget(theory);
+        QVBoxLayout* cl = new QVBoxLayout(content);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(6);
+        m_theoryLabels[0] = makeLabel(content);
+        cl->addWidget(m_theoryLabels[0]);
+        m_pipeline = new PipelineDiagram(content);
+        m_pipeline->setColors(QColor(T::text), QColor(T::textFaint), QColor(T::accent), QColor(T::bg2), QColor(T::bgHover));
+        cl->addWidget(m_pipeline);
+        cl->addStretch(1);
+        makeArea(content);
+    }
+    for (int i = 1; i < kTheoryPages; ++i) {
+        QWidget* content = new QWidget(theory);
+        QVBoxLayout* cl = new QVBoxLayout(content);
+        cl->setContentsMargins(0, 0, 6, 0);
+        m_theoryLabels[i] = makeLabel(content);
+        cl->addWidget(m_theoryLabels[i]);
+        cl->addStretch(1);
+        makeArea(content);
+    }
+    tLay->addWidget(m_theoryStack, 1);
+    connect(prev, &QPushButton::clicked, this, [this]() { showTheoryPage(m_theoryPage - 1); });
+    connect(next, &QPushButton::clicked, this, [this]() { showTheoryPage(m_theoryPage + 1); });
+
+    m_metricsTree = new QTreeWidget(page);
+    m_metricsTree->setColumnCount(4);
+    m_metricsTree->setHeaderLabels({"Parameter", "CAM1", "CAM2", "Unit"});
+    m_metricsTree->setRootIsDecorated(true);
+    m_metricsTree->setUniformRowHeights(true);
+    m_metricsTree->setAlternatingRowColors(true);
+    m_metricsTree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_metricsTree->setStyleSheet("QTreeWidget { font-family: 'IBM Plex Sans','Segoe UI',sans-serif; font-size: 13px; }");
+    m_metricsTree->header()->setStretchLastSection(false);
+    m_metricsTree->header()->setSectionResizeMode(0, QHeaderView::Interactive);
+    m_metricsTree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_metricsTree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    m_metricsTree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_metricsTree->setColumnWidth(0, 420);
+
+    QStackedWidget* views = new QStackedWidget(page);
+    views->addWidget(m_metricsTree);
+    views->addWidget(theory);
+    root->addWidget(views, 1);
+
+    QSettings s(settingsPath(), QSettings::IniFormat);
+    m_theoryPage = std::clamp(s.value("metricsTheoryPage", 1).toInt(), 0, kTheoryPages - 1);
+    m_theoryStack->setCurrentIndex(m_theoryPage);
+    const bool showTheory = s.value("metricsTheory", false).toBool();
+    m_btnTheory->setChecked(showTheory);
+    views->setCurrentIndex(showTheory ? 1 : 0);
+    connect(m_btnTheory, &QPushButton::toggled, this, [this, views](bool on) {
+        views->setCurrentIndex(on ? 1 : 0);
+        QSettings(settingsPath(), QSettings::IniFormat).setValue("metricsTheory", on);
+        refreshTheory();
+    });
+
+    m_metricsTimer = new QTimer(this);
+    m_metricsTimer->setInterval(1000);
+    connect(m_metricsTimer, &QTimer::timeout, this, &MainWindow::refreshMetrics);
+    return page;
+}
+
+void MainWindow::refreshMetrics()
+{
+    if (!m_metricsTree) return;
+    computeBudget();
+    const std::vector<MetricRow> rows = collectMetrics();
+    QStringList keys;
+    for (const MetricRow& r : rows) keys << r.group + QChar(0x1f) + r.name;
+
+    if (keys != m_metricsKeys) {
+        QSet<QString> collapsed;
+        for (int g = 0; g < m_metricsTree->topLevelItemCount(); ++g) {
+            QTreeWidgetItem* it = m_metricsTree->topLevelItem(g);
+            if (!it->isExpanded()) collapsed.insert(it->text(0));
+        }
+        const int scroll = m_metricsTree->verticalScrollBar()->value();
+        m_metricsTree->clear();
+        QTreeWidgetItem* groupItem = nullptr;
+        for (const MetricRow& r : rows) {
+            if (!groupItem || groupItem->text(0) != r.group) {
+                groupItem = new QTreeWidgetItem(m_metricsTree, QStringList{r.group});
+                QFont f = groupItem->font(0);
+                f.setBold(true);
+                groupItem->setFont(0, f);
+                groupItem->setFirstColumnSpanned(true);
+                groupItem->setExpanded(!collapsed.contains(r.group));
+            }
+            new QTreeWidgetItem(groupItem, QStringList{r.name, r.cam1, r.cam2, r.unit});
+        }
+        m_metricsTree->verticalScrollBar()->setValue(scroll);
+        m_metricsKeys = keys;
+    } else {
+        size_t n = 0;
+        for (int g = 0; g < m_metricsTree->topLevelItemCount(); ++g) {
+            QTreeWidgetItem* groupItem = m_metricsTree->topLevelItem(g);
+            for (int k = 0; k < groupItem->childCount() && n < rows.size(); ++k, ++n) {
+                QTreeWidgetItem* it = groupItem->child(k);
+                const MetricRow& r = rows[n];
+                if (it->text(1) != r.cam1) it->setText(1, r.cam1);
+                if (it->text(2) != r.cam2) it->setText(2, r.cam2);
+                if (it->text(3) != r.unit) it->setText(3, r.unit);
+            }
+        }
+    }
+
+    if (m_lblMetricsHead) {
+        const SensorMetrics& a = m_sensorMetrics[0];
+        const SensorMetrics& b = m_sensorMetrics[1];
+        const ErrorBudget& e = m_budget;
+        auto one = [](bool ok, double v, int prec) { return ok ? QString::number(v, 'f', prec) : QString("—"); };
+        QString html = QString("<span style='color:%1'>γ</span> <span style='color:%2'>%3</span> / "
+                               "<span style='color:%4'>%5</span> %")
+                           .arg(T::textFaint, T::cam1, one(a.flat, a.gammaRms * 100.0, 3), T::cam2,
+                                one(b.flat, b.gammaRms * 100.0, 3));
+        if (!a.flat || !b.flat)
+            html += QString(" <span style='color:%1'>(take a flat frame)</span>").arg(T::warn);
+        html += QString("  ·  <span style='color:%1'>σ<sub>res</sub></span> %2 DN")
+                    .arg(T::textFaint, one(e.valid, e.total, 2));
+        if (e.valid && e.dominant >= 0)
+            html += QString(" <span style='color:%1'>(%2)</span>").arg(T::textFaint, kTermNames[e.dominant]);
+        html += QString("  ·  <span style='color:%1'>k</span> %2").arg(T::textFaint).arg(m_channelK, 0, 'f', 4);
+        if (m_lblMetricsHead->text() != html) m_lblMetricsHead->setText(html);
+    }
+    refreshTheory();
+}
+
+static QString csvField(const QString& v)
+{
+    if (!v.contains(QRegularExpression("[\",\\n\\r]"))) return v;
+    QString q = v;
+    q.replace('"', "\"\"");
+    return '"' + q + '"';
+}
+
+static int writeCsvMaps(const QString& basePath, const cv::Mat& map, int decimals)
+{
+    if (map.empty()) return 0;
+    std::vector<cv::Mat> planes;
+    cv::split(map, planes);
+    static const char* kSuffix[] = {"_b", "_g", "_r", "_a"};
+    int written = 0;
+    for (size_t c = 0; c < planes.size(); ++c) {
+        cv::Mat p;
+        planes[c].convertTo(p, CV_32F);
+        const QString path = basePath + (planes.size() > 1 ? QString(kSuffix[std::min<size_t>(c, 3)]) : QString())
+                             + ".csv";
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return -1;
+        std::string line;
+        char buf[48];
+        for (int y = 0; y < p.rows; ++y) {
+            const float* row = p.ptr<float>(y);
+            line.clear();
+            for (int x = 0; x < p.cols; ++x) {
+                if (x) line += ',';
+                if (std::isnan(row[x])) {
+                    line += "nan";
+                } else {
+                    const int n = std::snprintf(buf, sizeof(buf), "%.*f", decimals, double(row[x]));
+                    line.append(buf, size_t(std::max(0, n)));
+                }
+            }
+            line += '\n';
+            if (f.write(line.data(), qint64(line.size())) != qint64(line.size())) return -1;
+        }
+        ++written;
+    }
+    return written;
+}
+
+void MainWindow::exportMetrics()
+{
+    QSettings s(settingsPath(), QSettings::IniFormat);
+    const QString start = s.value("metricsExportDir", QCoreApplication::applicationDirPath() + "/metrics").toString();
+    QDir().mkpath(start);
+    const QString parent = QFileDialog::getExistingDirectory(this, "Export metrics into", start);
+    if (parent.isEmpty()) return;
+    s.setValue("metricsExportDir", parent);
+
+    const QString dir = parent + "/metrics_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+    if (!QDir().mkpath(dir)) {
+        m_statusBar->showMessage("Could not create " + dir, 8000);
+        return;
+    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    bool ok = true;
+    int files = 0;
+
+    QFile summary(dir + "/summary.csv");
+    if (summary.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QStringList lines{"group,parameter,cam1,cam2,unit"};
+        for (const MetricRow& r : collectMetrics())
+            lines << QStringList{csvField(r.group), csvField(r.name), csvField(r.cam1), csvField(r.cam2),
+                                 csvField(r.unit)}.join(',');
+        const QByteArray data = "\xEF\xBB\xBF" + lines.join('\n').toUtf8() + '\n';
+        ok = summary.write(data) == data.size() && ok;
+        ++files;
+    } else {
+        ok = false;
+    }
+
+    auto count = [&](int n) {
+        if (n < 0) ok = false;
+        else files += n;
+    };
+    for (int i = 0; i < 2; ++i) {
+        const QString cam = QString("_cam%1").arg(i + 1);
+        if (m_ffDark.valid()) {
+            count(writeCsvMaps(dir + "/dark_mean" + cam, m_ffDark.mean[i], 3));
+            count(writeCsvMaps(dir + "/dark_noise" + cam, m_ffDark.sigma[i], 4));
+        }
+        if (m_ffFlat.valid()) count(writeCsvMaps(dir + "/gamma" + cam, gammaMap(i), 6));
+    }
+    QApplication::restoreOverrideCursor();
+
+    QString msg = QString("Metrics: %1 files in %2.").arg(files).arg(QDir::toNativeSeparators(dir));
+    if (!m_ffDark.valid()) msg += " No dark frame: no dark maps.";
+    else if (m_ffDark.sigma[0].empty()) msg += " The dark frame has no σ_ij map: take it again.";
+    if (!m_ffFlat.valid()) msg += " No flat frame: no γ map.";
+    if (!ok) msg += " Some files could not be written.";
+    m_statusBar->showMessage(msg, 15000);
 }
 
 bool MainWindow::eventFilter(QObject* obj, QEvent* event)
@@ -5453,9 +7131,10 @@ void MainWindow::updateView()
         m_splitter->hide();
         m_resultView->show();
 
-        cv::Mat diff = applyDiffView(f1, alignedF2, valid1, valid2);
-
+        const cv::Mat index = applyDiffView(f1, alignedF2, valid1, valid2);
+        cv::Mat diff;
         if (showPeaks) {
+            diff = colorizeDiff(index);
             drawTarget(diff, maxLoc1, cv::Scalar(0, 255, 255), "P1");
             drawTarget(diff, maxLoc2, cv::Scalar(255, 0, 255), "P2");
         }
@@ -5469,7 +7148,8 @@ void MainWindow::updateView()
         m_resultView->setColorScale(m_diffScaleRamp, st.fullScale, "|D|, DN");
 
         m_lastDiffResult = diff;
-        displayMat(m_resultView, diff);
+        m_lastDiffIndex = diff.empty() ? index : cv::Mat();
+        displayMat(m_resultView, diff.empty() ? index : diff, diff.empty());
         updateDiffReadout();
     }
 }
@@ -6136,11 +7816,13 @@ void MainWindow::pushWorkerParams()
     p.bilateralStrength = m_bilateralStrength;
     p.noiseFloor        = m_noiseFloor;
     p.clipLevel         = m_clipLevel;
+    p.lumaRadius        = m_lumaRadius;
     m_worker->setParams(p);
 }
 
-void MainWindow::displayMat(ImageView* view, const cv::Mat& mat)
+void MainWindow::displayMat(ImageView* view, const cv::Mat& mat, bool jet)
 {
+    const bool lowPass = jet || framesAreMosaic();
     if (mat.empty() || view == nullptr || !view->isVisible()) return;
     if (mat.channels() != 1 && mat.channels() != 3) return;
 
@@ -6153,12 +7835,24 @@ void MainWindow::displayMat(ImageView* view, const cv::Mat& mat)
                        cv::Size(src.cols / 2, src.rows / 2), 0, 0, cv::INTER_AREA);
             src = half;
         }
-        if (src.cols != target.width() || src.rows != target.height())
-            cv::resize(src, src, cv::Size(target.width(), target.height()), 0, 0, cv::INTER_AREA);
+        if (src.cols != target.width() || src.rows != target.height()) {
+            cv::Mat smooth = src;
+            if (lowPass) cv::GaussianBlur(src, smooth, cv::Size(3, 3), 0);
+            cv::resize(smooth, src, cv::Size(target.width(), target.height()), 0, 0, cv::INTER_LINEAR);
+        }
     }
 
     auto* bgra = new cv::Mat();
     cv::cvtColor(src, *bgra, src.channels() == 1 ? cv::COLOR_GRAY2BGRA : cv::COLOR_BGR2BGRA);
+    if (jet && src.channels() == 1) {
+        static const cv::Mat jet4 = [] {
+            cv::Mat t(1, 256, CV_8UC4);
+            const auto& lut = jetLut();
+            for (int i = 0; i < 256; ++i) t.at<cv::Vec4b>(i) = cv::Vec4b(lut[i][0], lut[i][1], lut[i][2], 255);
+            return t;
+        }();
+        cv::LUT(*bgra, jet4, *bgra);
+    }
     QImage img(bgra->data, bgra->cols, bgra->rows, static_cast<qsizetype>(bgra->step),
                QImage::Format_RGB32,
                [](void* m) { delete static_cast<cv::Mat*>(m); }, bgra);
@@ -6211,9 +7905,8 @@ QString MainWindow::buildSnapshotBaseName(const QString& prefix) const
         }
         if (enabled("CM")) {
             switch (m_colorMode) {
-                case ColorMode::COLOR:      parts << "RGB"; break;
-                case ColorMode::GRAY_CV:    parts << "GRY"; break;
-                case ColorMode::GRAY_NATIVE: parts << "GRYN"; break;
+                case ColorMode::COLOR:    parts << "RGB"; break;
+                case ColorMode::MONO_RAW: parts << "MONO"; break;
             }
         }
         if (enabled("FH") && m_chkFlipHor2 && m_chkFlipHor2->isChecked()) parts << "FH";
@@ -6364,7 +8057,7 @@ void MainWindow::showExposureDialog()
     QString camBtnSty = QString(
         "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 6px;"
         " padding: 4px 14px; font-weight: 600; font-size: 11px;"
-        " font-family: 'Space Mono','JetBrains Mono',monospace; letter-spacing: 0.06em; }"
+        " font-family: 'IBM Plex Sans','Segoe UI',sans-serif; letter-spacing: 0.06em; }"
         "QPushButton:checked { background: %4; color: %5; border-color: %4; }")
         .arg(T::bg2).arg(T::text).arg(T::border).arg(T::accent).arg(T::onAccent);
     btnCam1->setStyleSheet(camBtnSty);
@@ -6569,9 +8262,60 @@ static QString uniqueBaseName(const QString& dir, const QString& base, const QSt
     }
 }
 
+bool MainWindow::framesAreMosaic() const
+{
+#ifdef DUALCAM_HAVE_GST
+    return m_colorMode == ColorMode::MONO_RAW && m_libcameraSession && m_lumaRadius == 0;
+#else
+    return false;
+#endif
+}
+
+QString MainWindow::pixelsTag() const
+{
+    if (m_colorMode != ColorMode::MONO_RAW) return "colour";
+    return m_lumaRadius == 2 ? "luma 5x5" : m_lumaRadius == 1 ? "luma 3x3" : "photosites";
+}
+
+QString MainWindow::kPixelsSignature() const
+{
+    if (m_colorMode != ColorMode::MONO_RAW) return "n/a";
+    return m_lumaRadius > 0 ? "luma" : "photosites";
+}
+
+void MainWindow::setMonoPixels(int lumaRadius)
+{
+    m_lumaRadius = std::clamp(lumaRadius, 0, 2);
+    if (m_comboMonoPixels) {
+        QSignalBlocker b(m_comboMonoPixels);
+        m_comboMonoPixels->setCurrentIndex(m_lumaRadius == 2 ? 0 : m_lumaRadius == 1 ? 1 : 2);
+    }
+    pushWorkerParams();
+    rebuildFlatField();
+    updateBayerBalanceTip();
+}
+
+QString MainWindow::pixelsDescription() const
+{
+    switch (m_lumaRadius) {
+    case 2: return "luma, 5x5: out = m + (g*g)m - (w*w)m, g = [1 4 6 4 1]/16, w = [1 0 6 0 1]/8 "
+                   "(each photosite minus the local offset of its colour)";
+    case 1: return "luma, 3x3: [1 2 1]x[1 2 1]/16 of the photosites";
+    default: return "photosites: one pixel per photosite, filter gains only";
+    }
+}
+
+cv::Mat MainWindow::snapshotImage(const cv::Mat& image) const
+{
+    if (!framesAreMosaic() || image.empty()) return image;
+    cv::Mat smooth;
+    cv::GaussianBlur(image, smooth, cv::Size(3, 3), 0);
+    return smooth;
+}
+
 void MainWindow::saveDiffSnapshot()
 {
-    if (m_lastDiffResult.empty()) {
+    if (m_lastDiffResult.empty() && m_lastDiffIndex.empty()) {
         m_statusBar->showMessage("No difference image available to save.", 3000);
         return;
     }
@@ -6583,7 +8327,9 @@ void MainWindow::saveDiffSnapshot()
     QString filePath = metricsDir + "/" + filename + ".jpg";
 
     ExifParams p = buildExifParams("diff");
-    bool success = saveSnapshotFile(filePath, m_lastDiffResult, p);
+    const cv::Mat image = !m_lastDiffResult.empty() ? snapshotImage(m_lastDiffResult)
+                                                     : colorizeDiff(snapshotImage(m_lastDiffIndex));
+    bool success = saveSnapshotFile(filePath, image, p);
 
     if (success) {
         m_statusBar->showMessage("Saved snapshot: " + filePath, 4000);
@@ -6606,8 +8352,8 @@ void MainWindow::saveDualSnapshot(bool combined)
     const QString baseName = uniqueBaseName(metricsDir, buildSnapshotBaseName("dual"),
         combined ? QStringList{".jpg"} : QStringList{"_cam1.jpg", "_cam2.jpg"});
 
-    cv::Mat f1 = m_frame1.clone();
-    cv::Mat f2 = m_frame2.clone();
+    cv::Mat f1 = snapshotImage(m_frame1).clone();
+    cv::Mat f2 = snapshotImage(m_frame2).clone();
     if (f1.channels() == 1) cv::cvtColor(f1, f1, cv::COLOR_GRAY2BGR);
     if (f2.channels() == 1) cv::cvtColor(f2, f2, cv::COLOR_GRAY2BGR);
 
@@ -6653,13 +8399,31 @@ ExifParams MainWindow::buildExifParams(const QString& mode) const
     obj["timestamp"] = QDateTime::currentDateTime().toString(Qt::ISODate);
     obj["userName"]  = m_snapshotNameEdit ? m_snapshotNameEdit->text().trimmed() : QString();
 
-    QString colorStr;
-    switch (m_colorMode) {
-        case ColorMode::COLOR:       colorStr = "RGB";        break;
-        case ColorMode::GRAY_CV:     colorStr = "GRAY_CV";    break;
-        case ColorMode::GRAY_NATIVE: colorStr = "GRAY_NATIVE"; break;
+    QString colorStr = "RGB";
+    if (m_colorMode == ColorMode::MONO_RAW) {
+#ifdef DUALCAM_HAVE_GST
+        colorStr = m_libcameraSession ? "MONO_RAW" : "MONO_LUMA";
+#else
+        colorStr = "MONO_LUMA";
+#endif
     }
     obj["colorMode"] = colorStr;
+    if (colorStr == "MONO_RAW") obj["pixels"] = pixelsDescription();
+    obj["snapshotSmoothing"] = framesAreMosaic() ? "Gaussian 3x3, [1 2 1]/4 per axis: removes the Bayer pattern"
+                                                 : "none";
+    if (colorStr == "MONO_RAW") {
+        QJsonObject balance;
+        const auto applied = appliedBayerGains();
+        for (int c = 0; c < 2; ++c) {
+            QJsonArray g;
+            for (float v : applied[c]) g.append(double(v));
+            balance[QString("cam%1").arg(c + 1)] = g;
+        }
+        balance["enabled"] = !m_chkBayerBalance || m_chkBayerBalance->isChecked();
+        balance["when"] = m_bayerBalanceWhen.isValid() ? m_bayerBalanceWhen.toString(Qt::ISODate) : QString("never");
+        balance["exposure"] = m_bayerBalanceExposure;
+        obj["bayerGains"] = balance;
+    }
     obj["flipHorizontal2"] = m_chkFlipHor2 && m_chkFlipHor2->isChecked();
     obj["flipVertical2"]   = m_chkFlipVer2 && m_chkFlipVer2->isChecked();
 
@@ -6822,7 +8586,8 @@ ExifParams MainWindow::buildExifParams(const QString& mode) const
 void MainWindow::saveSettings()
 {
     QSettings s(settingsPath(), QSettings::IniFormat);
-    s.setValue("colorMode", m_comboColorMode->currentIndex());
+    s.setValue("colorMode", colorModeSetting(m_colorMode));
+    s.setValue("monoPixels", monoPixelsSetting(m_lumaRadius));
     s.setValue("flipVer2", m_chkFlipVer2->isChecked());
     s.setValue("flipHor2", m_chkFlipHor2->isChecked());
     s.setValue("align", m_chkAlign->isChecked());
@@ -6901,7 +8666,8 @@ void MainWindow::loadSettings()
     m_resHudVisible          = s.value("resourceHud", false).toBool();
     m_fpsHudVisible          = s.value("fpsHud", false).toBool();
 
-    m_comboColorMode->setCurrentIndex(s.value("colorMode", 1).toInt());
+    m_comboColorMode->setCurrentIndex(int(colorModeFromSetting(s.value("colorMode"))));
+    setMonoPixels(monoPixelsFromSetting(s.value("monoPixels")));
     m_chkFlipVer2->setChecked(s.value("flipVer2", false).toBool());
     m_chkFlipHor2->setChecked(s.value("flipHor2", false).toBool());
     m_chkAlign->setChecked(s.value("align", false).toBool());
@@ -6915,6 +8681,7 @@ void MainWindow::loadSettings()
     m_btnPeakIntensities->setChecked(s.value("trackPeaks", false).toBool());
     if (m_spnClipLevel) m_spnClipLevel->setValue(s.value("clipLevel", 254).toInt());
     loadFlatField(s);
+    loadBayerBalance(s);
     if (m_spnChannelK) loadKCalibration(s);
     if (m_chkAppendParams) m_chkAppendParams->setChecked(s.value("appendParams", false).toBool());
     if (m_chkSeparateFiles) m_chkSeparateFiles->setChecked(s.value("separateFiles", false).toBool());
@@ -7021,7 +8788,8 @@ void MainWindow::savePreset(const QString& name)
     QSettings s(settingsPath(), QSettings::IniFormat);
     s.beginGroup("presets");
     s.beginGroup(name);
-    s.setValue("colorMode", m_comboColorMode->currentIndex());
+    s.setValue("colorMode", colorModeSetting(m_colorMode));
+    s.setValue("monoPixels", monoPixelsSetting(m_lumaRadius));
     s.setValue("flipVer2", m_chkFlipVer2->isChecked());
     s.setValue("flipHor2", m_chkFlipHor2->isChecked());
     s.setValue("align", m_chkAlign->isChecked());
@@ -7056,7 +8824,8 @@ void MainWindow::loadPreset(const QString& name)
     QSettings s(settingsPath(), QSettings::IniFormat);
     s.beginGroup("presets");
     s.beginGroup(name);
-    m_comboColorMode->setCurrentIndex(s.value("colorMode", 1).toInt());
+    m_comboColorMode->setCurrentIndex(int(colorModeFromSetting(s.value("colorMode"))));
+    if (s.contains("monoPixels")) setMonoPixels(monoPixelsFromSetting(s.value("monoPixels")));
     m_chkFlipVer2->setChecked(s.value("flipVer2", false).toBool());
     m_chkFlipHor2->setChecked(s.value("flipHor2", false).toBool());
     m_chkAlign->setChecked(s.value("align", false).toBool());
@@ -7255,6 +9024,7 @@ void MainWindow::initCommands()
         {"cmd_preview", "Toggle Preview Mode", "Capture", CmdType::Action, [this](){ togglePreviewMode(); }, {}},
         {"cmd_nav_collapse", "Toggle Side Rail", "Capture", CmdType::Action, [this](){ setNavExpanded(!m_navExpanded); }, {}},
         {"cmd_gallery", "Open Gallery", "Snapshot", CmdType::Action, [this](){ setNavItem(NavItem::Gallery); }, {}},
+        {"cmd_metrics", "Open Metrics", "Snapshot", CmdType::Action, [this](){ setNavItem(NavItem::Metrics); }, {}},
         {"cmd_minimize_dialogs", "Minimize All Dialogs", "Capture", CmdType::Action, [this](){ minimizeAllDialogs(); }, {}},
         {"cmd_color_mode", "Cycle Color Mode", "Capture", CmdType::Action, [this](){
             if (!m_comboColorMode) return;
@@ -7464,7 +9234,7 @@ public:
         m_stepLbl = new QLabel(m_card);
         m_stepLbl->setStyleSheet(QString(
             "color:%1; font-size:10px; font-weight:700; letter-spacing:0.10em;"
-            " font-family:'Space Mono',monospace;").arg(T::accent));
+            " font-family:'IBM Plex Sans','Segoe UI',sans-serif;").arg(T::accent));
         m_title = new QLabel(m_card);
         m_title->setStyleSheet(QString("color:%1; font-size:14px; font-weight:600;").arg(T::text));
         m_text = new QLabel(m_card);

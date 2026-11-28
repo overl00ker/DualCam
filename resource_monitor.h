@@ -32,6 +32,12 @@ struct ResourceStats {
     qint64 memUsedMB = -1;
     qint64 memTotalMB = -1;
     qint64 appRssMB = -1;
+    double cam1Fps = -1;
+    double cam2Fps = -1;
+    double cam1Lost = -1;
+    double cam2Lost = -1;
+    double cam1Unused = -1;
+    double cam2Unused = -1;
     double processedFps = -1;
     double displayedFps = -1;
     double droppedFps = -1;
@@ -41,6 +47,12 @@ class ResourceMonitor : public QObject {
     Q_OBJECT
 public:
     struct FrameCounters {
+        qint64 cam1 = 0;
+        qint64 cam2 = 0;
+        qint64 lost1 = 0;
+        qint64 lost2 = 0;
+        qint64 unused1 = 0;
+        qint64 unused2 = 0;
         qint64 processed = 0;
         qint64 displayed = 0;
         qint64 dropped = 0;

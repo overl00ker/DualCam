@@ -11,6 +11,7 @@ have() { apt-cache show "$1" >/dev/null 2>&1; }
 
 pkgs=(git build-essential cmake ninja-build pkg-config
       qt6-base-dev qt6-charts-dev libopencv-dev
+      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good)
 
 datavis=""

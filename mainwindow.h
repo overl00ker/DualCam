@@ -13,6 +13,8 @@
 #include <opencv2/video/background_segm.hpp>
 
 #include "exif_writer.h"
+#include "resource_monitor.h"
+#include "physics_metrics.h"
 
 #include <deque>
 #include <vector>
@@ -25,6 +27,7 @@
 #include <QKeySequence>
 #include <QShortcut>
 #include <functional>
+#include <memory>
 #include <QMap>
 #include <QThread>
 #include <QMutex>
@@ -71,8 +74,10 @@ class QDoubleSpinBox;
 class QDialog;
 class QListWidget;
 class QFrame;
+class QTreeWidget;
+class PipelineDiagram;
 
-enum class ColorMode { GRAY_NATIVE, GRAY_CV, COLOR };
+enum class ColorMode { MONO_RAW, COLOR };
 
 enum class NavItem {
     None,
@@ -82,6 +87,7 @@ enum class NavItem {
     Focus,
     Snapshot,
     Presets,
+    Metrics,
     Gallery
 };
 
@@ -160,6 +166,8 @@ struct KCalibration {
     double spread = 0.0;
     QString exposure;
     QString flatField;
+    QString bayerBalance;
+    QString pixelMode;
     QSize frameSize;
     std::vector<double> perFrame;
 };
@@ -178,7 +186,7 @@ struct ManualAdjust {
 };
 
 struct WorkerParams {
-    ColorMode colorMode = ColorMode::GRAY_CV;
+    ColorMode colorMode = ColorMode::MONO_RAW;
     bool flipHor2 = false;
     bool flipVer2 = false;
     double motionThr = 0.05;
@@ -187,16 +195,20 @@ struct WorkerParams {
     int bilateralStrength = 5;
     int noiseFloor = 15;
     int clipLevel = 254;
+    int lumaRadius = 2;
 };
 
 enum FieldKind { FieldDark = 1, FieldFlat = 2 };
 
 struct FieldFrame {
     std::array<cv::Mat, 2> mean;
+    std::array<cv::Mat, 2> sigma;
     std::array<double, 2> noise{};
     QDateTime when;
     int frames = 0;
     QString exposure;
+    std::array<std::array<float, 4>, 2> bayerGains{};
+    QString pixels;
     bool valid() const { return !mean[0].empty() && !mean[1].empty(); }
 };
 
@@ -207,7 +219,69 @@ struct FlatFieldStats {
     std::array<double, 2> noise{};
     std::array<double, 2> clipped{};
     std::array<int, 2> dead{};
+    std::array<bool, 2> rejected{};
 };
+
+struct MetricRow {
+    QString group;
+    QString name;
+    QString cam1;
+    QString cam2;
+    QString unit;
+};
+
+struct SensorMetrics {
+    bool dark = false;
+    bool darkSigma = false;
+    double darkMean = 0.0;
+    double darkSpatial = 0.0;
+    double darkNoiseRms = 0.0;
+    double darkNoiseMedian = 0.0;
+    bool flat = false;
+    bool flatSigma = false;
+    bool darkSubtracted = false;
+    double signalMean = 0.0;
+    double gammaRms = 0.0;
+    double gammaMin = 0.0;
+    double gammaMax = 0.0;
+    double gammaNoise = 0.0;
+    double gammaCorrected = 0.0;
+    qint64 pixels = 0;
+    qint64 excluded = 0;
+    bool ptc = false;
+    double flatVar = 0.0;
+    double darkVar = 0.0;
+    double convGain = 0.0;
+};
+
+struct ErrorBudget {
+    bool valid = false;
+    bool diffView = false;
+    bool psfMatched = false;
+    ResidualFit fit;
+    double k = 1.0;
+    double sum = 0.0;
+    bool electrons = false;
+    double sumElectrons = 0.0;
+    bool flatApplied = false;
+    bool prnuKnown = false;
+    std::array<double, 2> gamma{};
+    double rmsPrnu = 0.0;
+    bool noiseKnown = false;
+    bool readKnown = false;
+    double rmsNoiseFrame = 0.0;
+    double rmsQuant = 0.0;
+    double rmsNoise = 0.0;
+    int frames = 1;
+    double total = 0.0;
+    double stochastic = 0.0;
+    int dominant = -1;
+    bool dkCalKnown = false;
+    double dkCal = 0.0;
+};
+
+class GstCapture;
+struct BayerStats;
 
 class CameraWorker : public QThread {
     Q_OBJECT
@@ -224,6 +298,10 @@ public:
     void cancelFieldCapture();
     int fieldCaptureProgress();
 
+    using BayerGains = std::array<float, 4>;
+    void setBayerGains(const std::array<BayerGains, 2>& gains);
+    void startBayerBalance(int frames);
+
     qint64 processedFrames() const { return m_statProcessed.load(); }
     qint64 droppedFrames() const { return m_statDropped.load(); }
     qint64 cameraFrames(int cam) const { return m_statCam[cam].load(); }
@@ -235,6 +313,7 @@ signals:
     void framesProcessed(cv::Mat f1, cv::Mat f2, double focus1, double focus2, bool motion, qint64 frameCount);
     void fieldCaptured(int kind, int frames, cv::Mat sum1, cv::Mat sumSq1, cv::Mat sum2, cv::Mat sumSq2);
     void cameraError(QString msg);
+    void bayerBalanceMeasured(QList<double> levels1, QList<double> levels2, double used1, double used2);
 
 protected:
     void run() override;
@@ -243,13 +322,20 @@ private:
     void launch();
     void grabLoop(int cam);
     void accumulateField(int cam, const cv::Mat& frame);
+    bool balanceWanted(int cam);
+    void accumulateBayerBalance(int cam, const BayerStats& stats);
     void applyTemporalDenoise(std::array<cv::Mat, 2>& frames, int bufferSize);
     double detectMotion(const cv::Mat& frame);
-    std::array<double, 2> calculateFocus(const std::array<cv::Mat, 2>& frames);
+    std::array<double, 2> calculateFocus(const std::array<cv::Mat, 2>& frames, bool mosaic);
     cv::Mat toWorkingFormat(const cv::Mat& frame, ColorMode mode);
+
+    bool readFrame(int cam, cv::Mat& frame, qint64& ptsNs, BayerStats* stats);
 
     cv::VideoCapture m_cap1;
     cv::VideoCapture m_cap2;
+#ifdef DUALCAM_HAVE_GST
+    std::array<std::unique_ptr<GstCapture>, 2> m_gst;
+#endif
     std::atomic<bool> m_running{false};
     std::array<QThread*, 2> m_grabbers{};
 
@@ -269,6 +355,14 @@ private:
     std::array<int, 2> m_captureCount{};
     std::array<cv::Mat, 2> m_captureSum;
     std::array<cv::Mat, 2> m_captureSumSq;
+
+    QMutex m_balanceMutex;
+    std::array<BayerGains, 2> m_bayerGains{BayerGains{1, 1, 1, 1}, BayerGains{1, 1, 1, 1}};
+    int m_balanceTarget = 0;
+    std::array<int, 2> m_balanceCount{};
+    std::array<std::array<double, 4>, 2> m_balanceSum{};
+    std::array<double, 2> m_balanceCells{};
+    std::array<double, 2> m_balanceAllCells{};
 
     cv::Ptr<cv::BackgroundSubtractorMOG2> m_bgSubtractor;
     std::array<cv::Mat, 2> m_ema;
@@ -378,7 +472,7 @@ private:
     QString buildSnapshotBaseName(const QString& prefix) const;
     ExifParams buildExifParams(const QString& mode) const;
 
-    void displayMat(ImageView* view, const cv::Mat& mat);
+    void displayMat(ImageView* view, const cv::Mat& mat, bool jet = false);
     double calculateFocus(const cv::Mat& frame);
     void pushWorkerParams();
 
@@ -397,6 +491,21 @@ private:
 
     void startFieldCapture(int kind);
     void onFieldCaptured(int kind, int frames, cv::Mat sum1, cv::Mat sumSq1, cv::Mat sum2, cv::Mat sumSq2);
+    void startBayerBalance();
+    void onBayerBalanceMeasured(const QList<double>& levels1, const QList<double>& levels2,
+                                double used1, double used2);
+    void saveBayerBalance();
+    void loadBayerBalance(QSettings& s);
+    void updateBayerBalanceTip();
+    std::array<CameraWorker::BayerGains, 2> appliedBayerGains() const;
+    QString bayerBalanceSignature() const;
+    bool framesAreMosaic() const;
+    QString pixelsTag() const;
+    QString kPixelsSignature() const;
+    QString pixelsDescription() const;
+    void setMonoPixels(int lumaRadius);
+    cv::Mat snapshotImage(const cv::Mat& image) const;
+    bool darkFrameUsable() const;
     void rebuildFlatField();
     void clearFlatField();
     bool flatFieldActive() const;
@@ -405,6 +514,21 @@ private:
     void updateFlatInfo();
     bool saveFlatField();
     void loadFlatField(QSettings& s);
+    void fieldMaps(int cam, cv::Mat& flat, cv::Mat& dark, cv::Mat& flatSigma, cv::Mat& darkSigma,
+                   bool& darkUsed) const;
+    cv::Mat gammaMap(int cam, cv::Mat* live = nullptr, std::vector<double>* levels = nullptr) const;
+    void updateSensorMetrics();
+    QWidget* buildMetricsTab();
+    bool registeredPair(cv::Mat& a, cv::Mat& b, cv::Mat& valid, bool& psfMatched, bool& diffView) const;
+    void computeBudget();
+    QString theoryTitle(int page) const;
+    QString theoryHtml(int page) const;
+    void showTheoryPage(int page);
+    void refreshTheory();
+    void refreshMetrics();
+    std::vector<MetricRow> collectMetrics() const;
+    QString metricsText() const;
+    void exportMetrics();
 
     QStringList getLibCameraIds();
     void probeCameras();
@@ -448,6 +572,7 @@ private:
     cv::Mat m_frame2;
     cv::Mat m_eccWarpMatrix;
     cv::Mat m_lastDiffResult;
+    cv::Mat m_lastDiffIndex;
     std::vector<double> m_validKey;
     cv::Mat m_valid1;
     cv::Mat m_valid2;
@@ -488,7 +613,7 @@ private:
     QTimer* m_diffReadoutTimer = nullptr;
     int m_bilateralStrength = 5;
 
-    ColorMode m_colorMode = ColorMode::GRAY_CV;
+    ColorMode m_colorMode = ColorMode::MONO_RAW;
 
     ManualAdjust m_manualAdj1;
     ManualAdjust m_manualAdj2;
@@ -590,6 +715,16 @@ private:
     QLabel* m_lblDiffInfo = nullptr;
     QLabel* m_lblStretchGain = nullptr;
 
+    QCheckBox* m_chkBayerBalance = nullptr;
+    QPushButton* m_btnBayerBalance = nullptr;
+    QComboBox* m_comboMonoPixels = nullptr;
+    int m_lumaRadius = 2;
+    std::array<CameraWorker::BayerGains, 2> m_bayerGains{CameraWorker::BayerGains{1, 1, 1, 1},
+                                                         CameraWorker::BayerGains{1, 1, 1, 1}};
+    QDateTime m_bayerBalanceWhen;
+    QString m_bayerBalanceExposure;
+    bool m_bayerBalancing = false;
+
     QCheckBox* m_chkFlatField = nullptr;
     QPushButton* m_btnFlatDark = nullptr;
     QPushButton* m_btnFlatFlat = nullptr;
@@ -602,6 +737,24 @@ private:
     std::array<cv::Mat, 2> m_ffGain;
     std::array<cv::Mat, 2> m_ffOffset;
     int m_ffCapturing = 0;
+    std::array<SensorMetrics, 2> m_sensorMetrics;
+
+    QTreeWidget* m_metricsTree = nullptr;
+    QLabel* m_lblMetricsHead = nullptr;
+    ErrorBudget m_budget;
+    QPushButton* m_btnMetricsDark = nullptr;
+    QPushButton* m_btnMetricsFlat = nullptr;
+    QPushButton* m_btnTheory = nullptr;
+    QWidget* m_theoryBox = nullptr;
+    QLabel* m_lblTheoryTitle = nullptr;
+    QLabel* m_lblTheoryPage = nullptr;
+    QStackedWidget* m_theoryStack = nullptr;
+    std::vector<QLabel*> m_theoryLabels;
+    PipelineDiagram* m_pipeline = nullptr;
+    int m_theoryPage = 0;
+    QTimer* m_metricsTimer = nullptr;
+    QStringList m_metricsKeys;
+    ResourceStats m_lastResStats;
 
     QLabel* m_lblFocus1Big;
     QLabel* m_lblFocus2Big;

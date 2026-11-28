@@ -1,6 +1,8 @@
 #include <QApplication>
 #include <QScreen>
 #include <QIcon>
+#include <QFont>
+#include <QFontDatabase>
 #include "mainwindow.h"
 
 int main(int argc, char* argv[])
@@ -9,6 +11,14 @@ int main(int argc, char* argv[])
 
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/icon.ico"));
+    for (const char* face : {"Regular", "Italic", "Medium", "SemiBold", "Bold"})
+        QFontDatabase::addApplicationFont(QString(":/fonts/IBMPlexSans-%1.ttf").arg(face));
+    QFontDatabase::addApplicationFont(":/fonts/IBMPlexMath-Regular.otf");
+    QFont font;
+    font.setFamilies({"IBM Plex Sans", "Segoe UI", "DejaVu Sans"});
+    font.setStyleHint(QFont::SansSerif);
+    font.setPointSizeF(9.5);
+    app.setFont(font);
 
     MainWindow w;
     w.setWindowTitle("DualCam");
